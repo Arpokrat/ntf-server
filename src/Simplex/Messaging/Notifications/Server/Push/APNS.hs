@@ -18,6 +18,7 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
     PushProviderClient,
     APNSErrorResponse (..),
     apnsProviderHost,
+    apnsNotification,
     defaultAPNSPushClientConfig,
     createAPNSPushClient,
     apnsPushProviderClient,
@@ -204,16 +205,17 @@ apnsProviderHost = \case
   PPApnsDev -> Just "api.sandbox.push.apple.com"
   PPApnsProd -> Just "api.push.apple.com"
 
-defaultAPNSPushClientConfig :: APNSPushClientConfig
-defaultAPNSPushClientConfig =
+defaultAPNSPushClientConfig :: ByteString -> Text -> APNSPushClientConfig
+defaultAPNSPushClientConfig topic teamId =
   APNSPushClientConfig
     { tokenTTL = 1800, -- 30 minutes
       authKeyFileEnv = "APNS_KEY_FILE", -- the environment variables APNS_KEY_FILE and APNS_KEY_ID must be set, or the server would fail to start
       authKeyAlg = "ES256",
       authKeyIdEnv = "APNS_KEY_ID",
-      paddedNtfLength = 3072,
-      appName = "chat.simplex.app",
-      appTeamId = "5NN7GUYB6T",
+      -- the largest push, a message push, is then 3940 bytes: APNs refuses payloads over 4096 bytes
+      paddedNtfLength = 2816,
+      appName = topic,
+      appTeamId = teamId,
       apnsPort = "443",
       http2cfg = defaultHTTP2ClientConfig {bufferSize = 16384},
       caStoreFile = "/etc/ssl/cert.pem",
@@ -297,7 +299,7 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
     encrypt :: ByteString -> (Text -> APNSNotification) -> Either C.CryptoError APNSNotification
     encrypt ntfData f = f . safeDecodeUtf8 . U.encode <$> C.cbEncrypt tknDhSecret nonce ntfData paddedLen
     apn aps notificationData = APNSNotification {aps, notificationData}
-    apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "Encrypted message or another app event", category = Just ntfCategoryCheckMessage}
+    apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "New activity", category = Just ntfCategoryCheckMessage}
 
 -- apnAlert alert = APNSAlert {alert, badge = Nothing, sound = Nothing, category = Nothing}
 

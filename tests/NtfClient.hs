@@ -137,7 +137,7 @@ ntfServerCfg =
       pushQSize = 2,
       smpAgentCfg = defaultSMPClientAgentConfig {persistErrorInterval = 0},
       apnsConfig =
-        defaultAPNSPushClientConfig
+        (defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00")
           { apnsPort = apnsTestPort,
             caStoreFile = "tests/fixtures/ca.crt"
           },

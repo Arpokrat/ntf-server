@@ -140,16 +140,21 @@ ntfServerCLI cfgPath logPath =
                \# TTL and interval to check inactive clients\n\
                \disconnect = off\n"
             <> ("# ttl = " <> tshow (ttl defaultInactiveClientExpiration) <> "\n")
-            <> ("# check_interval = " <> tshow (checkInterval defaultInactiveClientExpiration) <> "\n")
+            <> ("# check_interval = " <> tshow (checkInterval defaultInactiveClientExpiration) <> "\n\n")
+            <> "[APNS]\n\
+               \# Required: the iOS app's bundle identifier (APNs topic) and the Apple Developer Team ID.\n\
+               \# topic =\n\
+               \# team_id =\n"
     enableStoreLog' = settingIsOn "STORE_LOG" "enable"
     runServer startOptions ini = do
       setLogLevel $ logLevel startOptions
       hSetBuffering stdout LineBuffering
       hSetBuffering stderr LineBuffering
+      apnsCfg <- either exitError pure iniAPNSConfig
       fp <- checkSavedFingerprint cfgPath defaultX509Config
       let host = either (const "<hostnames>") T.unpack $ lookupValue "TRANSPORT" "host" ini
           port = T.unpack $ strictIni "TRANSPORT" "port" ini
-          cfg@NtfServerConfig {transports} = serverConfig
+          cfg@NtfServerConfig {transports} = serverConfig apnsCfg
           srv = ProtoServerWithAuth (NtfServer [THDomainName host] (if port == "443" then "" else port) (C.KeyHash fp)) Nothing
       printServiceInfo serverVersion srv
       printNtfServerConfig transports dbStoreConfig
@@ -165,7 +170,11 @@ ntfServerCLI cfgPath logPath =
               confirmMigrations = MCYesUp,
               deletedTTL = iniDeletedTTL ini
             }
-        serverConfig =
+        iniAPNSConfig = defaultAPNSPushClientConfig <$> (encodeUtf8 <$> requiredIni "topic") <*> requiredIni "team_id"
+        requiredIni key = case lookupValue "APNS" key ini of
+          Right v | not (T.null v) -> Right v
+          _ -> Left $ "Error: " <> T.unpack key <> " is not set in section [APNS] of " <> iniFile <> "."
+        serverConfig apnsCfg =
           NtfServerConfig
             { transports = iniTransports ini,
               controlPort = either (const Nothing) (Just . T.unpack) $ lookupValue "TRANSPORT" "control_port" ini,
@@ -192,7 +201,7 @@ ntfServerCLI cfgPath logPath =
                     ownServerDomains = either (const []) (map encodeUtf8 . T.words) $ lookupValue "SUBSCRIBER" "own_server_domains" ini,
                     persistErrorInterval = 0 -- seconds
                   },
-              apnsConfig = defaultAPNSPushClientConfig,
+              apnsConfig = apnsCfg,
               allowTestPushProvider = False,
               subsBatchSize = 900,
               inactiveClientExpiration =

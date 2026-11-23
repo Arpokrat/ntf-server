@@ -235,6 +235,18 @@ ntfServerTest storeLog = do
   lookupValue "TRANSPORT" "port" ini `shouldBe` Right "443"
   lookupValue "TRANSPORT" "websockets" ini `shouldBe` Right "off"
   doesFileExist (ntfCfgPath <> "/ca.key") `shouldReturn` True
+  let iniFile = ntfCfgPath <> "/ntf-server.ini"
+      startRefused key = do
+        r' <- lines <$> capture_ (withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())
+        r' `shouldContain` ["Error: " <> key <> " is not set in section [APNS] of " <> iniFile <> "."]
+        r' `shouldNotContain` ["Serving NTF protocol on port 443 (TLS)..."]
+      setAPNS kvs = writeIniFile iniFile ini {iniSections = HM.insert "APNS" kvs (iniSections ini)}
+  startRefused "topic"
+  setAPNS [("topic", "com.example.ntf-test"), ("team_id", "")]
+  startRefused "team_id"
+  setAPNS [("team_id", "TESTTEAM00")]
+  startRefused "topic"
+  setAPNS [("topic", "com.example.ntf-test"), ("team_id", "TESTTEAM00")]
   r <- lines <$> capture_ (withArgs ["start"] $ (100000 `timeout` ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure (Just ()))
   r `shouldContain` ["SMP notifications server v" <> simplexmqVersionCommit]
   r `shouldContain` (if storeLog then ["Store log: " <> ntfLogPath <> "/ntf-server-store.log"] else ["Store log disabled."])

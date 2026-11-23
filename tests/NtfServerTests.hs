@@ -19,8 +19,11 @@ import qualified Data.Aeson.Types as JT
 import Data.Bifunctor (first)
 import qualified Data.ByteString.Base64.URL as U
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
+import qualified Data.ByteString.Lazy as LB
 import qualified Data.List.NonEmpty as L
 import Data.Text.Encoding (encodeUtf8)
+import Data.Time.Clock.System (SystemTime (..))
 import NtfClient
 import SMPClient as SMP
 import ServerTests
@@ -38,9 +41,11 @@ import ServerTests
 import qualified Simplex.Messaging.Agent.Protocol as AP
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Encoding
+import Simplex.Messaging.Encoding.String (StrEncoding (..))
 import Simplex.Messaging.Notifications.Protocol
 import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..))
 import Simplex.Messaging.Notifications.Server.Push.APNS
+import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
 import Simplex.Messaging.Notifications.Transport (THandleNTF)
 import Simplex.Messaging.Parsers (parse, parseAll)
 import Simplex.Messaging.Protocol hiding (notification)
@@ -327,3 +332,38 @@ createNtfQueueNEW h sPub nPub = do
   (rId', rId) #== "same queue ID"
   let rcvNtfDhSecret = C.dh' rcvNtfSrvPubDhKey rcvNtfPrivDhKey
   pure ((sId, rId, rKey, dhShared), nId, rcvNtfDhSecret)
+
+ntfPushSizeTests :: Spec
+ntfPushSizeTests =
+  it "should keep the largest push within APNs' payload limit of 4096 bytes" $ do
+    g <- C.newRandom
+    (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    nonce <- atomically $ C.randomCbNonce g
+    let apnsCfg = defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00"
+        tkn =
+          NtfTknRec
+            { ntfTknId = EntityId $ B.replicate 24 't',
+              token = DeviceToken PPApnsProd $ B.replicate 64 'a',
+              tknStatus = NTActive,
+              tknVerifyKey = tknPub,
+              tknDhPrivKey = dhPriv,
+              tknDhSecret = C.dh' dhPub dhPriv,
+              tknRegCode = NtfRegCode $ B.replicate 32 'c',
+              tknCronInterval = 0,
+              tknUpdatedAt = Nothing
+            }
+        hosts = B.replicate 60 'r' <> "." <> B.replicate 11 's' <> ".example.com," <> B.replicate 56 'o' <> ".onion"
+        Right srv = strDecode $ "smp://" <> strEncode SMP.testKeyHash <> "@" <> hosts
+        record =
+          PNMessageData
+            { smpQueue = SMPQueueNtf srv (EntityId $ B.replicate 24 'n'),
+              ntfTs = MkSystemTime 9999999999 0,
+              nmsgNonce = nonce,
+              encNMsgMeta = B.replicate 144 'm'
+            }
+        pushSize pn = either (error . show) (LB.length . J.encode) $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) pn
+    B.length (strEncode (srv :: SMPServer)) `shouldBe` 198
+    pushSize (PNMessage $ L.fromList $ replicate 6 record) `shouldSatisfy` (<= 4096)
+    pushSize (PNVerification $ NtfRegCode $ B.replicate 32 'c') `shouldSatisfy` (<= 4096)
+    pushSize PNCheckMessages `shouldSatisfy` (<= 4096)
