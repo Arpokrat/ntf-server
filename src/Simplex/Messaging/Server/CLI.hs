@@ -172,8 +172,8 @@ createServerX509_ createCA cfgPath x509cfg = do
         \distinguished_name = req_distinguished_name\n\
         \prompt = no\n\n\
         \[req_distinguished_name]\n\
-        \CN = SMP server CA\n\
-        \O = SimpleX\n\n\
+        \CN = Arpokrat server CA\n\
+        \O = Arpokrat\n\n\
         \[v3]\n\
         \subjectKeyIdentifier = hash\n\
         \authorityKeyIdentifier = keyid:always\n\

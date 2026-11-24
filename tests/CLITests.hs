@@ -52,6 +52,7 @@ import Database.PostgreSQL.Simple.Types (Query (..))
 import NtfClient (ntfTestServerDBConnectInfo, ntfTestServerDBConnstr, ntfTestStoreDBOpts)
 import SMPClient (postgressBracket)
 import Simplex.Messaging.Agent.Store.Postgres.Options (DBOpts (..))
+import Simplex.Messaging.Encoding.String (strEncode)
 import Simplex.Messaging.Notifications.Server.Main
 import System.Process (callCommand)
 #endif
@@ -236,6 +237,14 @@ ntfServerTest storeLog = do
   lookupValue "TRANSPORT" "port" ini `shouldBe` Right "443"
   lookupValue "TRANSPORT" "websockets" ini `shouldBe` Right "off"
   doesFileExist (ntfCfgPath <> "/ca.key") `shouldReturn` True
+  [caCert] <- XF.readSignedObject (ntfCfgPath </> "ca.crt") :: IO [X.SignedCertificate]
+  let caSubject = X.certSubjectDN $ X.getCertificate caCert
+  map (X.getCharacterStringRawData . snd) (X.getDistinguishedElements caSubject) `shouldBe` ["Arpokrat server CA", "Arpokrat"]
+  X.getCharacterStringRawData <$> X.getDnElement X.DnOrganization caSubject `shouldBe` Just "Arpokrat"
+  X.certIssuerDN (X.getCertificate caCert) `shouldBe` caSubject
+  Fingerprint caFp <- loadFileFingerprint (ntfCfgPath </> "ca.crt")
+  caFp `shouldBe` C.sha256Hash (X.encodeSignedObject caCert)
+  B.readFile (ntfCfgPath </> "fingerprint") `shouldReturn` (strEncode caFp <> "\n")
   let iniFile = ntfCfgPath <> "/ntf-server.ini"
       startRefused key = do
         r' <- lines <$> capture_ (withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())
