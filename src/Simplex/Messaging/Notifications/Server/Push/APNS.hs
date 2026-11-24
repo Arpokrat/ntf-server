@@ -20,11 +20,12 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
     apnsProviderHost,
     apnsNotification,
     defaultAPNSPushClientConfig,
+    checkAPNSKey,
     createAPNSPushClient,
     apnsPushProviderClient,
   ) where
 
-import Control.Exception (Exception, throwIO)
+import Control.Exception (Exception, evaluate, throwIO)
 import Control.Logger.Simple
 import Control.Monad.Except
 import Control.Monad.IO.Class
@@ -45,6 +46,7 @@ import Data.Bifunctor (first)
 import qualified Data.ByteString.Base64.URL as U
 import Data.ByteString.Builder (lazyByteString)
 import Data.ByteString.Char8 (ByteString)
+import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import qualified Data.CaseInsensitive as CI
 import Data.Int (Int64)
@@ -71,8 +73,9 @@ import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
 import Simplex.Messaging.Parsers (defaultJSON)
 import Simplex.Messaging.Transport.HTTP2 (HTTP2Body (..))
 import Simplex.Messaging.Transport.HTTP2.Client
-import Simplex.Messaging.Util (safeDecodeUtf8, tshow)
-import System.Environment (getEnv)
+import Simplex.Messaging.Util (catchAll, safeDecodeUtf8, tshow)
+import System.Environment (getEnv, lookupEnv)
+import System.IO.Error (ioeGetErrorString, tryIOError)
 import System.X509 (getSystemCertificateStore)
 import UnliftIO.STM
 
@@ -117,6 +120,24 @@ readECPrivateKey f = do
   -- this pattern match is specific to APNS key type, it may need to be extended for other push providers
   [PK.Unprotected (X.PrivKeyEC X.PrivKeyEC_Named {privkeyEC_name, privkeyEC_priv})] <- PK.readKeyFile f
   pure EC.PrivateKey {private_curve = ECT.getCurveByName privkeyEC_name, private_d = privkeyEC_priv}
+
+checkAPNSKey :: APNSPushClientConfig -> IO (Either String ())
+checkAPNSKey APNSPushClientConfig {authKeyFileEnv, authKeyIdEnv} = runExceptT $ do
+  keyFile <- envValue authKeyFileEnv
+  _ <- envValue authKeyIdEnv
+  s <- liftIO (tryIOError $ B.readFile keyFile) >>= either (throwE . unreadable) pure
+  liftIO (evaluate (isP256Key $ PK.readKeyFileFromMemory s) `catchAll` \_ -> pure False) >>= \case
+    True -> pure ()
+    False -> throwE $ "Error: the file named by " <> authKeyFileEnv <> " is not an EC P-256 private key in PEM."
+  where
+    envValue name =
+      liftIO (lookupEnv name) >>= \case
+        Just v | not (null v) -> pure v
+        _ -> throwE $ "Error: " <> name <> " is not set."
+    unreadable e = "Error: the file named by " <> authKeyFileEnv <> " cannot be read (" <> ioeGetErrorString e <> ")."
+    isP256Key = \case
+      [PK.Unprotected (X.PrivKeyEC X.PrivKeyEC_Named {privkeyEC_name = ECT.SEC_p256r1})] -> True
+      _ -> False
 
 data PushNotification
   = PNVerification NtfRegCode

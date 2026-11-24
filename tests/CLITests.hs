@@ -33,7 +33,7 @@ import Simplex.Messaging.Util (catchAll_)
 import qualified SMPWeb
 import Simplex.Messaging.Server.Web (serveStaticFiles, attachStaticFiles)
 import System.Directory (doesFileExist)
-import System.Environment (withArgs)
+import System.Environment (lookupEnv, setEnv, unsetEnv, withArgs)
 import System.FilePath ((</>))
 import System.IO.Silently (capture_)
 import System.Timeout (timeout)
@@ -42,7 +42,7 @@ import Test.Main (withStdin)
 import UnliftIO (catchAny)
 import UnliftIO.Async (async, cancel)
 import UnliftIO.Concurrent (threadDelay)
-import UnliftIO.Exception (bracket)
+import UnliftIO.Exception (bracket, finally)
 import Util
 
 #if defined(dbServerPostgres)
@@ -53,6 +53,7 @@ import NtfClient (ntfTestServerDBConnectInfo, ntfTestServerDBConnstr, ntfTestSto
 import SMPClient (postgressBracket)
 import Simplex.Messaging.Agent.Store.Postgres.Options (DBOpts (..))
 import Simplex.Messaging.Notifications.Server.Main
+import System.Process (callCommand)
 #endif
 
 cfgPath :: FilePath
@@ -247,13 +248,39 @@ ntfServerTest storeLog = do
   setAPNS [("team_id", "TESTTEAM00")]
   startRefused "topic"
   setAPNS [("topic", "com.example.ntf-test"), ("team_id", "TESTTEAM00")]
+  let p384KeyFile = ntfCfgPath </> "p384.key"
+      notP256 = "Error: the file named by APNS_KEY_FILE is not an EC P-256 private key in PEM."
+      keyRefused vars msg keyFile_ = do
+        r' <- lines <$> capture_ (withEnv vars $ withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())
+        r' `shouldContain` [msg]
+        r' `shouldNotContain` ["Serving NTF protocol on port 443 (TLS)..."]
+        forM_ keyFile_ $ \f -> keyLines f >>= mapM_ (\l -> r' `shouldNotSatisfy` any (l `isInfixOf`))
+  callCommand $ "openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out " <> p384KeyFile
+  keyRefused [("APNS_KEY_FILE", Nothing)] "Error: APNS_KEY_FILE is not set." Nothing
+  keyRefused [("APNS_KEY_ID", Nothing)] "Error: APNS_KEY_ID is not set." Nothing
+  keyRefused [("APNS_KEY_FILE", Nothing), ("APNS_KEY_ID", Nothing)] "Error: APNS_KEY_FILE is not set." Nothing
+  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "missing.p8")] "Error: the file named by APNS_KEY_FILE cannot be read (does not exist)." Nothing
+  keyRefused [("APNS_KEY_FILE", Just ntfCfgPath)] "Error: the file named by APNS_KEY_FILE cannot be read (inappropriate type)." Nothing
+  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "ca.key")] notP256 (Just $ ntfCfgPath </> "ca.key")
+  keyRefused [("APNS_KEY_FILE", Just p384KeyFile)] notP256 (Just p384KeyFile)
+  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "ca.crt")] notP256 Nothing
+  keyRefused [("APNS_KEY_FILE", Just iniFile)] notP256 Nothing
+  Just apnsKeyFile <- lookupEnv "APNS_KEY_FILE"
+  apnsKeyLines <- keyLines apnsKeyFile
   r <- lines <$> capture_ (withArgs ["start"] $ (100000 `timeout` ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure (Just ()))
+  mapM_ (\l -> r `shouldNotSatisfy` any (l `isInfixOf`)) apnsKeyLines
   r `shouldContain` ["SMP notifications server v" <> simplexmqVersionCommit]
   r `shouldContain` (if storeLog then ["Store log: " <> ntfLogPath <> "/ntf-server-store.log"] else ["Store log disabled."])
   r `shouldContain` ["Serving NTF protocol on port 443 (TLS)..."]
   capture_ (withStdin "Y" . withArgs ["delete"] $ ntfServerCLI ntfCfgPath ntfLogPath)
     >>= (`shouldSatisfy` ("WARNING: deleting the server will make all queues inaccessible" `isPrefixOf`))
   doesFileExist (cfgPath <> "/ca.key") `shouldReturn` False
+  where
+    keyLines f = filter (\l -> not (null l) && not ("-----" `isPrefixOf` l)) . lines <$> readFile f
+    withEnv vars action = do
+      saved <- mapM (\(k, _) -> (,) k <$> lookupEnv k) vars
+      (mapM_ setVar vars >> action) `finally` mapM_ setVar saved
+    setVar (k, v) = maybe (unsetEnv k) (setEnv k) v
 #endif
 
 xftpServerTest :: Bool -> IO ()
