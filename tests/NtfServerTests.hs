@@ -24,6 +24,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.List (isInfixOf)
 import qualified Data.List.NonEmpty as L
+import Data.Maybe (isJust)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time.Clock.System (SystemTime (..))
 import NtfClient
@@ -41,6 +42,7 @@ import ServerTests
     pattern Resp,
   )
 import qualified Simplex.Messaging.Agent.Protocol as AP
+import Simplex.Messaging.Agent.RetryInterval (RetryInterval (..))
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String (StrEncoding (..))
@@ -53,6 +55,7 @@ import Simplex.Messaging.Parsers (parse, parseAll)
 import Simplex.Messaging.Protocol hiding (notification)
 import Simplex.Messaging.Server.Env.STM (AStoreType)
 import Simplex.Messaging.Transport
+import System.Timeout (timeout)
 import Test.Hspec hiding (fit, it)
 import UnliftIO.STM
 import Util
@@ -64,6 +67,9 @@ ntfServerTests ps@(t, _) = do
     it "rejects APNS test provider unless enabled" $ testApnsTestProviderRejected t
   describe "APNS client" $ do
     it "should validate APNS server certificate" testApnsServerCertificate
+  describe "APNS push delivery" $ do
+    it "resumes sending notifications after the push provider is unreachable" $ testPushWorkerResumesAfterOutage t
+    it "does not connect to the push provider when the key file is not configured" testNoConnectWithoutKeyFile
   describe "Notification subscriptions (NKEY)" $ testNotificationSubscription ps createNtfQueueNKEY
   describe "Notification subscriptions (NEW with ntf creds)" $ testNotificationSubscription ps createNtfQueueNEW
   describe "Retried notification subscription" $ testRetriedNtfSubscription ps
@@ -106,6 +112,37 @@ testApnsServerCertificate = withAPNSMockServer $ \_ -> do
   where
     NtfServerConfig {apnsConfig} = ntfServerCfg
     certError s (e :: IOError) = s `isInfixOf` show e
+
+testPushWorkerResumesAfterOutage :: ASrvTransport -> Expectation
+testPushWorkerResumesAfterOutage (ATransport (t :: TProxy c 'TServer)) = do
+  g <- C.newRandom
+  (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+  (dhPub, _dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+  let tkn = DeviceToken PPApnsTest "abcd"
+      newTkn = NewNtfTkn tkn tknPub dhPub
+  withNtfServerCfg ntfCfg $ \_ ->
+    testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+      RespNtf "1" NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey ("1", NoEntity, TNEW newTkn)
+      threadDelay 1000000
+      withAPNSMockServer $ \apns -> do
+        RespNtf "2" NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey ("2", NoEntity, TNEW newTkn)
+        delivered <- timeout 5000000 $ getMockNotification apns tkn
+        isJust delivered `shouldBe` True
+  where
+    NtfServerConfig {apnsConfig} = ntfServerCfg
+    ntfCfg =
+      ntfServerCfg
+        { transports = [(ntfTestPort, ATransport t, False)],
+          apnsConfig = apnsConfig {reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
+        }
+
+testNoConnectWithoutKeyFile :: Expectation
+testNoConnectWithoutKeyFile =
+  createAPNSPushClient "localhost" apnsCfgMissingKey `shouldThrow` keyFileError
+  where
+    NtfServerConfig {apnsConfig} = ntfServerCfg
+    apnsCfgMissingKey = apnsConfig {authKeyFileEnv = "APNS_KEY_FILE_MISSING"}
+    keyFileError (e :: IOError) = "APNS_KEY_FILE_MISSING" `isInfixOf` show e
 
 pattern RespNtf :: CorrId -> QueueId -> NtfResponse -> Transmission (Either ErrorType NtfResponse)
 pattern RespNtf corrId queueId command <- (corrId, queueId, Right command)
