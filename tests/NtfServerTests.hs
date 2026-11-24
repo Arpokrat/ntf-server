@@ -14,6 +14,7 @@
 module NtfServerTests where
 
 import Control.Concurrent (threadDelay)
+import qualified Control.Exception as E
 import Control.Monad (void)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Types as JT
@@ -24,7 +25,7 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.List (isInfixOf)
 import qualified Data.List.NonEmpty as L
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time.Clock.System (SystemTime (..))
 import NtfClient
@@ -55,6 +56,11 @@ import Simplex.Messaging.Parsers (parse, parseAll)
 import Simplex.Messaging.Protocol hiding (notification)
 import Simplex.Messaging.Server.Env.STM (AStoreType)
 import Simplex.Messaging.Transport
+import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
+import Simplex.Messaging.Transport.Server (ServerCredentials (..))
+import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
+import System.FilePath ((</>))
+import System.Process (callCommand)
 import System.Timeout (timeout)
 import Test.Hspec hiding (fit, it)
 import UnliftIO.STM
@@ -67,6 +73,7 @@ ntfServerTests ps@(t, _) = do
     it "rejects APNS test provider unless enabled" $ testApnsTestProviderRejected t
   describe "APNS client" $ do
     it "should validate APNS server certificate" testApnsServerCertificate
+    it "should send no push to an APNS server with another CA or another host name" $ testApnsImpostorGetsNoPush t
   describe "APNS push delivery" $ do
     it "resumes sending notifications after the push provider is unreachable" $ testPushWorkerResumesAfterOutage t
     it "does not connect to the push provider when the key file is not configured" testNoConnectWithoutKeyFile
@@ -112,6 +119,61 @@ testApnsServerCertificate = withAPNSMockServer $ \_ -> do
   where
     NtfServerConfig {apnsConfig} = ntfServerCfg
     certError s (e :: IOError) = s `isInfixOf` show e
+
+testApnsImpostorGetsNoPush :: ASrvTransport -> Expectation
+testApnsImpostorGetsNoPush (ATransport (t :: TProxy c 'TServer)) =
+  withWrongNameCredentials $ \wrongName -> do
+    withImpostor otherCA $ \_ ->
+      createAPNSPushClient "localhost" apnsConfig `shouldThrow` certError "InvalidSignature"
+    withImpostor wrongName $ \_ ->
+      createAPNSPushClient "localhost" apnsConfig `shouldThrow` certError "NameMismatch"
+    g <- C.newRandom
+    (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, _dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    let tkn = DeviceToken PPApnsTest "abcd"
+    withNtfServerCfg ntfCfg $ \_ ->
+      testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+        let register corrId = do
+              RespNtf _ NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey (corrId, NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+              pure ()
+        withImpostor otherCA $ \apns -> do
+          register "1"
+          (isNothing <$> timeout 3000000 (getMockNotification apns tkn)) `shouldReturn` True
+        withImpostor wrongName $ \apns -> do
+          register "2"
+          (isNothing <$> timeout 3000000 (getMockNotification apns tkn)) `shouldReturn` True
+        withAPNSMockServer $ \apns -> do
+          register "3"
+          (isJust <$> timeout 5000000 (getMockNotification apns tkn)) `shouldReturn` True
+  where
+    NtfServerConfig {apnsConfig} = ntfServerCfg
+    ntfCfg =
+      ntfServerCfg
+        { transports = [(ntfTestPort, ATransport t, False)],
+          apnsConfig = apnsConfig {reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
+        }
+    certError s (e :: IOError) = s `isInfixOf` show e
+    withImpostor creds = E.bracket (getAPNSMockServer apnsMockServerConfig {https2Credentials = creds}) closeAPNSMockServer
+    otherCA =
+      ServerCredentials
+        { caCertificateFile = Just "tests/fixtures/ca2.crt",
+          privateKeyFile = "tests/fixtures/server2.key",
+          certificateFile = "tests/fixtures/server2.crt"
+        }
+    withWrongNameCredentials action = do
+      let d = "tests/tmp/apns-impostor"
+          run = callCommand . unwords
+      createDirectoryIfMissing True d
+      (`E.finally` removeDirectoryRecursive d) $ do
+        run ["openssl genpkey -algorithm ED448 -out", d </> "server.key"]
+        run ["openssl req -new -subj /CN=apns.invalid -key", d </> "server.key", "-out", d </> "server.csr"]
+        run ["openssl x509 -req -days 1 -set_serial 1 -extfile tests/fixtures/openssl_server.conf -extensions v3 -CA tests/fixtures/ca.crt -CAkey tests/fixtures/ca.key -in", d </> "server.csr", "-out", d </> "server.crt"]
+        action
+          ServerCredentials
+            { caCertificateFile = Just "tests/fixtures/ca.crt",
+              privateKeyFile = d </> "server.key",
+              certificateFile = d </> "server.crt"
+            }
 
 testPushWorkerResumesAfterOutage :: ASrvTransport -> Expectation
 testPushWorkerResumesAfterOutage (ATransport (t :: TProxy c 'TServer)) = do
