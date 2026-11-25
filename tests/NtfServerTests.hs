@@ -85,7 +85,9 @@ ntfServerTests ps@(t, _) = do
   describe "Notification subscriptions (NKEY)" $ testNotificationSubscription ps createNtfQueueNKEY
   describe "Notification subscriptions (NEW with ntf creds)" $ testNotificationSubscription ps createNtfQueueNEW
   describe "Retried notification subscription" $ testRetriedNtfSubscription ps
-  describe "Token deleted from the database" $ testDeletedTokenGetsNoPush ps
+  describe "Token deleted from the database" $ do
+    testDeletedTokenGetsNoPush ps
+    testDeletedTokenRegistersAgain ps
 
 ntfSyntaxTests :: ASrvTransport -> Spec
 ntfSyntaxTests (ATransport t) = do
@@ -288,6 +290,58 @@ testDeletedTokenGetsNoPush (ATransport t, msType) =
           sendAndAck "5" "hello 2"
           (isNothing <$> timeout 2000000 (getMockNotification apns tkn)) `shouldReturn` True
           RespNtf "6" _ (NRErr AUTH) <- signSendRecvNtf nh tknKey ("6", tId, TCHK)
+          pure ()
+  where
+    srv = SMPServer SMP.testHost SMP.testPort SMP.testKeyHash
+    deleteToken tId =
+      E.bracket (PSQL.connect ntfTestServerDBConnectInfo) PSQL.close $ \db -> do
+        _ <- PSQL.execute_ db "SET search_path TO ntf_server"
+        PSQL.execute db "DELETE FROM tokens WHERE token_id = ?" (PSQL.Only $ PSQL.Binary $ unEntityId tId)
+
+testDeletedTokenRegistersAgain :: (ASrvTransport, AStoreType) -> Spec
+testDeletedTokenRegistersAgain (ATransport t, msType) =
+  it "should send pushes again once the client registers a deleted token again, while the server runs" $ do
+    g <- C.newRandom
+    (sPub, sKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    let tkn = DeviceToken PPApnsTest "abcd"
+    withAPNSMockServer $ \apns ->
+      ntfTest t $ \nh ->
+        smpTest2 t msType $ \rh sh -> do
+          ((sId, rId, rKey, _), nId, _) <- createNtfQueueNKEY rh sPub nPub
+          let verificationCode ntfDh = do
+                APNSMockRequest {notification = APNSNotification {notificationData = Just ntfData}} <- getMockNotification apns tkn
+                let Right verification = ntfData .-> "verification"
+                    Right nonce = C.cbNonce <$> ntfData .-> "nonce"
+                    Right code = NtfRegCode <$> C.cbDecrypt (C.dh' ntfDh dhPriv) nonce verification
+                pure code
+              sendAndAck corrId msg = do
+                Resp _ _ OK <- signSendRecv sh sKey (corrId, sId, _SEND' msg)
+                Resp "" _ (MSG RcvMessage {msgId}) <- tGet1 rh
+                Resp "ack" _ OK <- signSendRecv rh rKey ("ack", rId, ACK msgId)
+                pure ()
+          RespNtf "1" NoEntity (NRTknId tId ntfDh) <- signSendRecvNtf nh tknKey ("1", NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+          code <- verificationCode ntfDh
+          RespNtf "2" _ NROk <- signSendRecvNtf nh tknKey ("2", tId, TVFY code)
+          RespNtf "3" _ (NRSubId _) <- signSendRecvNtf nh tknKey ("3", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf srv nId) nKey)
+          threadDelay 50000
+          sendAndAck "4" "hello"
+          APNSMockRequest {notification = APNSNotification {aps = APNSMutableContent {}}} <- getMockNotification apns tkn
+          deleteToken tId `shouldReturn` 1
+          sendAndAck "5" "hello 2"
+          (isNothing <$> timeout 2000000 (getMockNotification apns tkn)) `shouldReturn` True
+          RespNtf "6" _ (NRErr AUTH) <- signSendRecvNtf nh tknKey ("6", tId, TCHK)
+          RespNtf "7" NoEntity (NRTknId tId' ntfDh') <- signSendRecvNtf nh tknKey ("7", NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+          tId' `shouldNotBe` tId
+          code' <- verificationCode ntfDh'
+          RespNtf "8" _ NROk <- signSendRecvNtf nh tknKey ("8", tId', TVFY code')
+          RespNtf "9" _ (NRSubId _) <- signSendRecvNtf nh tknKey ("9", NoEntity, SNEW $ NewNtfSub tId' (SMPQueueNtf srv nId) nKey)
+          threadDelay 50000
+          sendAndAck "10" "hello 3"
+          (isJust <$> timeout 5000000 (getMockNotification apns tkn)) `shouldReturn` True
+          RespNtf "11" _ (NRTkn NTActive) <- signSendRecvNtf nh tknKey ("11", tId', TCHK)
           pure ()
   where
     srv = SMPServer SMP.testHost SMP.testPort SMP.testKeyHash
