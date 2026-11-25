@@ -19,6 +19,7 @@ import Control.Monad (void)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Types as JT
 import Data.Bifunctor (first)
+import Data.ByteArray.Encoding (Base (Base16), convertToBase)
 import qualified Data.ByteString.Base64.URL as U
 import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
@@ -28,6 +29,8 @@ import qualified Data.List.NonEmpty as L
 import Data.Maybe (isJust, isNothing)
 import Data.Text.Encoding (encodeUtf8)
 import Data.Time.Clock.System (SystemTime (..))
+import qualified Data.X509 as X
+import qualified Data.X509.CertificateStore as XS
 import qualified Database.PostgreSQL.Simple as PSQL
 import NtfClient
 import SMPClient as SMP
@@ -75,6 +78,7 @@ ntfServerTests ps@(t, _) = do
   describe "APNS client" $ do
     it "should validate APNS server certificate" testApnsServerCertificate
     it "should send no push to an APNS server with another CA or another host name" $ testApnsImpostorGetsNoPush t
+    it "should trust only the CAs of its store: Apple's two roots refuse the mock server, with the fixtures' CA added it is accepted" $ testApnsAppleRootsStore t
   describe "APNS push delivery" $ do
     it "resumes sending notifications after the push provider is unreachable" $ testPushWorkerResumesAfterOutage t
     it "does not connect to the push provider when the key file is not configured" testNoConnectWithoutKeyFile
@@ -176,6 +180,50 @@ testApnsImpostorGetsNoPush (ATransport (t :: TProxy c 'TServer)) =
               privateKeyFile = d </> "server.key",
               certificateFile = d </> "server.crt"
             }
+
+testApnsAppleRootsStore :: ASrvTransport -> Expectation
+testApnsAppleRootsStore (ATransport (t :: TProxy c 'TServer)) = do
+  roots <- maybe [] XS.listCertificates <$> XS.readCertificateStore appleRoots
+  map fingerprint roots `shouldMatchList` appleRootFingerprints
+  withRootsAndFixturesCA $ \rootsAndCA -> do
+    withAPNSMockServer $ \_ -> do
+      createAPNSPushClient "localhost" apnsConfig {caStoreFile = appleRoots} `shouldThrow` certError "UnknownCA"
+      void $ createAPNSPushClient "localhost" apnsConfig {caStoreFile = rootsAndCA}
+    pushDelivered appleRoots 3000000 `shouldReturn` False
+    pushDelivered rootsAndCA 5000000 `shouldReturn` True
+  where
+    appleRoots = "tests/fixtures/apns_roots.pem"
+    appleRootFingerprints =
+      [ "d7a7a0fb5d7e2731d771e9484ebcdef71d5f0c3e0a2948782bc83ee0ea699ef4",
+        "e793c9b02fd8aa13e21c31228accb08119643b749c898964b1746d46c3d4cbd2"
+      ]
+    fingerprint :: X.SignedCertificate -> ByteString
+    fingerprint = convertToBase Base16 . C.sha256Hash . X.encodeSignedObject
+    NtfServerConfig {apnsConfig} = ntfServerCfg
+    certError s (e :: IOError) = s `isInfixOf` show e
+    withRootsAndFixturesCA action = do
+      let d = "tests/tmp/apns-store"
+          store = d </> "apns_roots_and_ca.pem"
+      createDirectoryIfMissing True d
+      (`E.finally` removeDirectoryRecursive d) $ do
+        pems <- mapM B.readFile [appleRoots, "tests/fixtures/ca.crt"]
+        B.writeFile store $ B.concat pems
+        action store
+    pushDelivered store wait = do
+      g <- C.newRandom
+      (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+      (dhPub, _dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+      let tkn = DeviceToken PPApnsTest "abcd"
+          ntfCfg =
+            ntfServerCfg
+              { transports = [(ntfTestPort, ATransport t, False)],
+                apnsConfig = apnsConfig {caStoreFile = store, reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
+              }
+      withAPNSMockServer $ \apns ->
+        withNtfServerCfg ntfCfg $ \_ ->
+          testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+            RespNtf "1" NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey ("1", NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+            isJust <$> timeout wait (getMockNotification apns tkn)
 
 testPushWorkerResumesAfterOutage :: ASrvTransport -> Expectation
 testPushWorkerResumesAfterOutage (ATransport (t :: TProxy c 'TServer)) = do
