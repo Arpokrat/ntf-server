@@ -76,7 +76,6 @@ import Simplex.Messaging.Transport.HTTP2.Client
 import Simplex.Messaging.Util (catchAll, safeDecodeUtf8, tshow)
 import System.Environment (getEnv, lookupEnv)
 import System.IO.Error (ioeGetErrorString, tryIOError)
-import System.X509 (getSystemCertificateStore)
 import UnliftIO.STM
 
 data JWTHeader = JWTHeader
@@ -283,18 +282,20 @@ mkApnsJWTToken appTeamId jwtHeader privateKey = do
   pure (jwt, signedJWT)
 
 connectHTTPS2 :: HostName -> APNSPushClientConfig -> TVar (Maybe HTTP2Client) -> IO (Either HTTP2ClientError HTTP2Client)
-connectHTTPS2 apnsHost APNSPushClientConfig {apnsPort, http2cfg, caStoreFile} https2Client = do
-  caStore <- XS.readCertificateStore caStoreFile >>= maybe systemCAStore pure
-  r <- getHTTP2Client apnsHost apnsPort (Just caStore) http2cfg disconnected
-  case r of
-    Right client -> atomically . writeTVar https2Client $ Just client
-    Left e -> logError $ "Error connecting to APNS: " <> tshow e
-  pure r
+connectHTTPS2 apnsHost APNSPushClientConfig {apnsPort, http2cfg, caStoreFile} https2Client =
+  XS.readCertificateStore caStoreFile >>= \case
+    Nothing -> do
+      logError $ T.pack noStore
+      pure $ Left $ HCIOError noStore
+    Just caStore -> do
+      r <- getHTTP2Client apnsHost apnsPort (Just caStore) http2cfg disconnected
+      case r of
+        Right client -> atomically . writeTVar https2Client $ Just client
+        Left e -> logError $ "Error connecting to APNS: " <> tshow e
+      pure r
   where
     disconnected = atomically $ writeTVar https2Client Nothing
-    systemCAStore = do
-      logError $ "Error loading CertificateStore from " <> T.pack caStoreFile
-      getSystemCertificateStore
+    noStore = "APNs CA store " <> caStoreFile <> " is missing, unreadable or holds no certificate: not connecting to " <> apnsHost <> ", no push is sent until the store is fixed"
 
 getApnsHTTP2Client :: APNSPushClient -> IO (Either HTTP2ClientError HTTP2Client)
 getApnsHTTP2Client APNSPushClient {https2Client, apnsHost, apnsCfg} =

@@ -15,7 +15,7 @@ module NtfServerTests where
 
 import Control.Concurrent (threadDelay)
 import qualified Control.Exception as E
-import Control.Monad (void)
+import Control.Monad (forM_, void)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Types as JT
 import Data.Bifunctor (first)
@@ -62,7 +62,7 @@ import Simplex.Messaging.Server.Env.STM (AStoreType)
 import Simplex.Messaging.Transport
 import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
 import Simplex.Messaging.Transport.Server (ServerCredentials (..))
-import System.Directory (createDirectoryIfMissing, removeDirectoryRecursive)
+import System.Directory (createDirectoryIfMissing, emptyPermissions, getPermissions, removeDirectoryRecursive, removeFile, setPermissions)
 import System.FilePath ((</>))
 import System.Process (callCommand)
 import System.Timeout (timeout)
@@ -79,6 +79,7 @@ ntfServerTests ps@(t, _) = do
     it "should validate APNS server certificate" testApnsServerCertificate
     it "should send no push to an APNS server with another CA or another host name" $ testApnsImpostorGetsNoPush t
     it "should trust only the CAs of its store: Apple's two roots refuse the mock server, with the fixtures' CA added it is accepted" $ testApnsAppleRootsStore t
+    it "should refuse to connect while its CA store is missing, empty, unreadable or holds no certificate, and send pushes once it is fixed" $ testApnsUnusableStore t
   describe "APNS push delivery" $ do
     it "resumes sending notifications after the push provider is unreachable" $ testPushWorkerResumesAfterOutage t
     it "does not connect to the push provider when the key file is not configured" testNoConnectWithoutKeyFile
@@ -121,7 +122,7 @@ testApnsTestProviderRejected (ATransport (t :: TProxy c 'TServer)) = do
 testApnsServerCertificate :: Expectation
 testApnsServerCertificate = withAPNSMockServer $ \_ -> do
   void $ createAPNSPushClient "localhost" apnsConfig
-  void $ createAPNSPushClient "localhost" apnsConfig {caStoreFile = "tests/fixtures/no_ca.crt"}
+  createAPNSPushClient "localhost" apnsConfig {caStoreFile = "tests/fixtures/no_ca.crt"} `shouldThrow` certError "holds no certificate"
   createAPNSPushClient "localhost" apnsConfig {caStoreFile = "tests/fixtures/ca2.crt"} `shouldThrow` certError "InvalidSignature"
   createAPNSPushClient "127.0.0.1" apnsConfig `shouldThrow` certError "NameMismatch"
   where
@@ -226,6 +227,65 @@ testApnsAppleRootsStore (ATransport (t :: TProxy c 'TServer)) = do
           testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
             RespNtf "1" NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey ("1", NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
             isJust <$> timeout wait (getMockNotification apns tkn)
+
+testApnsUnusableStore :: ASrvTransport -> Expectation
+testApnsUnusableStore (ATransport (t :: TProxy c 'TServer)) = do
+  createDirectoryIfMissing True d
+  (`E.finally` removeDirectoryRecursive d) $ do
+    rootsAndCA <- B.concat <$> mapM B.readFile ["tests/fixtures/apns_roots.pem", "tests/fixtures/ca.crt"]
+    fixturesCA <- maybe [] XS.listCertificates <$> XS.readCertificateStore "tests/fixtures/ca.crt"
+    length fixturesCA `shouldBe` 1
+    keyPem <- B.readFile "tests/fixtures/server.key"
+    let missing = d </> "missing.pem"
+        empty = d </> "empty.pem"
+        der = d </> "ca.der"
+        keyOnly = d </> "key_only.pem"
+        unreadable = d </> "unreadable.pem"
+        usable = d </> "usable.pem"
+    B.writeFile empty ""
+    B.writeFile der $ B.concat $ map X.encodeSignedObject fixturesCA
+    B.writeFile keyOnly keyPem
+    B.writeFile unreadable rootsAndCA
+    readable <- getPermissions unreadable
+    setPermissions unreadable emptyPermissions
+    B.readFile unreadable `shouldThrow` anyIOException
+    B.writeFile usable rootsAndCA
+    withAPNSMockServer $ \_ -> do
+      forM_ [missing, empty, der, keyOnly, unreadable] $ \store ->
+        createAPNSPushClient "localhost" apnsConfig {caStoreFile = store} `shouldThrow` storeError store
+      void $ createAPNSPushClient "localhost" apnsConfig {caStoreFile = usable}
+    g <- C.newRandom
+    (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, _dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    let tkn = DeviceToken PPApnsTest "abcd"
+        store = d </> "cert.pem"
+        ntfCfg =
+          ntfServerCfg
+            { transports = [(ntfTestPort, ATransport t, False)],
+              apnsConfig = apnsConfig {caStoreFile = store, reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
+            }
+    withAPNSMockServer $ \apns ->
+      withNtfServerCfg ntfCfg $ \_ ->
+        testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+          let pushAfterRegistration corrId wait = do
+                RespNtf _ NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey (corrId, NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+                isJust <$> timeout wait (getMockNotification apns tkn)
+          pushAfterRegistration "1" 3000000 `shouldReturn` False
+          B.writeFile store ""
+          pushAfterRegistration "2" 3000000 `shouldReturn` False
+          B.writeFile store keyPem
+          pushAfterRegistration "3" 3000000 `shouldReturn` False
+          B.writeFile store rootsAndCA
+          setPermissions store emptyPermissions
+          pushAfterRegistration "4" 3000000 `shouldReturn` False
+          setPermissions store readable
+          pushAfterRegistration "5" 5000000 `shouldReturn` True
+          removeFile store
+          pushAfterRegistration "6" 3000000 `shouldReturn` True
+  where
+    d = "tests/tmp/apns-unusable-store"
+    NtfServerConfig {apnsConfig} = ntfServerCfg
+    storeError store (e :: IOError) = ("APNs CA store " <> store <> " is missing, unreadable or holds no certificate") `isInfixOf` show e
 
 testPushWorkerResumesAfterOutage :: ASrvTransport -> Expectation
 testPushWorkerResumesAfterOutage (ATransport (t :: TProxy c 'TServer)) = do
