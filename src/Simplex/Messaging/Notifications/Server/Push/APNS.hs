@@ -21,6 +21,7 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
     apnsNotification,
     defaultAPNSPushClientConfig,
     checkAPNSKey,
+    checkAPNSCAStore,
     createAPNSPushClient,
     apnsPushProviderClient,
   ) where
@@ -295,7 +296,15 @@ connectHTTPS2 apnsHost APNSPushClientConfig {apnsPort, http2cfg, caStoreFile} ht
       pure r
   where
     disconnected = atomically $ writeTVar https2Client Nothing
-    noStore = "APNs CA store " <> caStoreFile <> " is missing, unreadable or holds no certificate: not connecting to " <> apnsHost <> ", no push is sent until the store is fixed"
+    noStore = unusableCAStore caStoreFile <> ": not connecting to " <> apnsHost <> ", no push is sent until the store is fixed"
+
+checkAPNSCAStore :: APNSPushClientConfig -> IO (Either String ())
+checkAPNSCAStore APNSPushClientConfig {caStoreFile} =
+  maybe (Left $ unusableCAStore caStoreFile <> ": the server does not start until the store is fixed") (const $ Right ())
+    <$> XS.readCertificateStore caStoreFile
+
+unusableCAStore :: FilePath -> String
+unusableCAStore f = "APNs CA store " <> f <> " is missing, unreadable or holds no certificate"
 
 getApnsHTTP2Client :: APNSPushClient -> IO (Either HTTP2ClientError HTTP2Client)
 getApnsHTTP2Client APNSPushClient {https2Client, apnsHost, apnsCfg} =
