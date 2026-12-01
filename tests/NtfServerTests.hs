@@ -25,6 +25,7 @@ import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
 import Data.List (isInfixOf)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
 import Data.Maybe (isJust, isNothing)
 import Data.Text.Encoding (encodeUtf8)
@@ -61,6 +62,7 @@ import Simplex.Messaging.Parsers (parse, parseAll)
 import Simplex.Messaging.Protocol hiding (notification)
 import Simplex.Messaging.Server.Env.STM (AStoreType)
 import Simplex.Messaging.Transport
+import Simplex.Messaging.Transport.Client (TransportHost (..))
 import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
 import Simplex.Messaging.Transport.Server (ServerCredentials (..))
 import System.Directory (createDirectoryIfMissing, emptyPermissions, getPermissions, removeDirectoryRecursive, removeFile, setPermissions)
@@ -89,6 +91,7 @@ ntfServerTests ps@(t, _) = do
   describe "Notification subscriptions (NKEY)" $ testNotificationSubscription ps createNtfQueueNKEY
   describe "Notification subscriptions (NEW with ntf creds)" $ testNotificationSubscription ps createNtfQueueNEW
   describe "Retried notification subscription" $ testRetriedNtfSubscription ps
+  describe "Notification subscription address" $ testSNEWServerAddress ps
   describe "Token deleted from the database" $ do
     testDeletedTokenGetsNoPush ps
     testDeletedTokenRegistersAgain ps
@@ -654,6 +657,23 @@ type CreateQueueFunc =
   SndPublicAuthKey ->
   NtfPublicAuthKey ->
   IO ((SenderId, RecipientId, RcvPrivateAuthKey, RcvDhSecret), NotifierId, C.DhSecret 'C.X25519)
+
+testSNEWServerAddress :: (ASrvTransport, AStoreType) -> Spec
+testSNEWServerAddress (ATransport t, _msType) =
+  it "should reject a server without key hash or with a null byte in the host" $ do
+    g <- C.newRandom
+    (_nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    withAPNSMockServer $ \apns ->
+      ntfTest t $ \nh -> do
+        (tknKey, _dhSecret, tId, regCode) <- registerToken nh apns "abcd"
+        RespNtf "2" _ NROk <- signSendRecvNtf nh tknKey ("2", tId, TVFY regCode)
+        let nulHostSrv = SMPServer (THDomainName "\0" :| []) SMP.testPort SMP.testKeyHash
+            emptyKeyHashSrv = SMPServer SMP.testHost SMP.testPort (C.KeyHash "")
+        RespNtf "3" NoEntity (NRErr (CMD SYNTAX)) <-
+          signSendRecvNtf nh tknKey ("3", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf nulHostSrv (EntityId "abcd")) nKey)
+        RespNtf "4" NoEntity (NRErr (CMD SYNTAX)) <-
+          signSendRecvNtf nh tknKey ("4", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf emptyKeyHashSrv (EntityId "abcd")) nKey)
+        pure ()
 
 createNtfQueueNKEY :: CreateQueueFunc
 createNtfQueueNKEY h sPub nPub = do
