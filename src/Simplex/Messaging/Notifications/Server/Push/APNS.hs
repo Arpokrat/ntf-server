@@ -51,9 +51,11 @@ import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy.Char8 as LB
 import qualified Data.CaseInsensitive as CI
 import Data.Int (Int64)
-import Data.List (find)
+import Data.List (find, tails)
 import Data.List.NonEmpty (NonEmpty (..))
+import qualified Data.List.NonEmpty as L
 import Data.Map.Strict (Map)
+import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Text (Text)
 import qualified Data.Text as T
 import Data.Text.Encoding (encodeUtf8)
@@ -323,7 +325,7 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
     encrypt code $ \code' ->
       apn APNSBackground {contentAvailable = 1} . Just $ J.object ["nonce" .= nonce, "verification" .= code']
   PNMessage pnMessageData ->
-    encrypt (encodePNMessages pnMessageData) $ \ntfData ->
+    encrypt (encodePNMessages $ newestThatFit pnMessageData) $ \ntfData ->
       apn apnMutableContent . Just $ J.object ["nonce" .= nonce, "message" .= ntfData]
   -- PNAlert text -> Right $ apn (apnAlert $ APNSAlertText text) Nothing
   PNCheckMessages -> Right $ apn APNSBackground {contentAvailable = 1} . Just $ J.object ["checkMessages" .= True]
@@ -331,6 +333,9 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
     encrypt :: ByteString -> (Text -> APNSNotification) -> Either C.CryptoError APNSNotification
     encrypt ntfData f = f . safeDecodeUtf8 . U.encode <$> C.cbEncrypt tknDhSecret nonce ntfData paddedLen
     apn aps notificationData = APNSNotification {aps, notificationData}
+    -- the notices come oldest first: leaving out the oldest ones that do not fit the padded length keeps the push from being dropped
+    newestThatFit ntfs = fromMaybe (L.last ntfs :| []) $ find fitsPadding $ mapMaybe L.nonEmpty $ tails $ L.toList ntfs
+    fitsPadding ntfs = C.canPad (B.length $ encodePNMessages ntfs) paddedLen
     apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "New activity", category = Just ntfCategoryCheckMessage}
 
 -- apnAlert alert = APNSAlert {alert, badge = Nothing, sound = Nothing, category = Nothing}

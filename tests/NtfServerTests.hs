@@ -719,7 +719,7 @@ createNtfQueueNEW h sPub nPub = do
   pure ((sId, rId, rKey, dhShared), nId, rcvNtfDhSecret)
 
 ntfPushSizeTests :: Spec
-ntfPushSizeTests =
+ntfPushSizeTests = do
   it "should keep the largest push within APNs' payload limit of 4096 bytes" $ do
     g <- C.newRandom
     (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
@@ -752,3 +752,51 @@ ntfPushSizeTests =
     pushSize (PNMessage $ L.fromList $ replicate 6 record) `shouldSatisfy` (<= 4096)
     pushSize (PNVerification $ NtfRegCode $ B.replicate 32 'c') `shouldSatisfy` (<= 4096)
     pushSize PNCheckMessages `shouldSatisfy` (<= 4096)
+  it "should send the newest notices that fit the padding, in a push of the same size, when the six latest do not all fit" $ do
+    g <- C.newRandom
+    (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    nonce <- atomically $ C.randomCbNonce g
+    let apnsCfg = defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00"
+        dhSecret = C.dh' dhPub dhPriv
+        tkn =
+          NtfTknRec
+            { ntfTknId = EntityId $ B.replicate 24 't',
+              token = DeviceToken PPApnsProd $ B.replicate 64 'a',
+              tknStatus = NTActive,
+              tknVerifyKey = tknPub,
+              tknDhPrivKey = dhPriv,
+              tknDhSecret = dhSecret,
+              tknRegCode = NtfRegCode $ B.replicate 32 'c',
+              tknCronInterval = 0,
+              tknUpdatedAt = Nothing
+            }
+        server :: Int -> Int -> SMPServer
+        server label onions =
+          let domain = B.replicate label 'r' <> "." <> B.replicate 11 's' <> ".example.com"
+              hosts = B.intercalate "," $ domain : replicate onions (B.replicate 56 'o' <> ".onion")
+              Right srv = strDecode $ "smp://" <> strEncode SMP.testKeyHash <> "@" <> hosts
+           in srv
+        notices srvs =
+          L.fromList $
+            zipWith
+              (\i srv -> PNMessageData {smpQueue = SMPQueueNtf srv (EntityId $ B.pack $ replicate 23 'n' <> show i), ntfTs = MkSystemTime (9999999990 + fromIntegral i) 0, nmsgNonce = nonce, encNMsgMeta = B.replicate 144 'm'})
+              [1 :: Int ..]
+              srvs
+        times = map (\PNMessageData {ntfTs} -> ntfTs) . L.toList
+        sent ntfs = do
+          Right n@APNSNotification {aps = APNSMutableContent {}, notificationData = Just v} <- pure $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNMessage ntfs)
+          Right nonce' <- pure $ C.cbNonce <$> v .-> "nonce"
+          Right message <- pure $ v .-> "message"
+          Right decrypted <- pure $ C.cbDecrypt dhSecret nonce' message
+          Right received <- pure $ parse pnMessagesP (AP.INTERNAL "error parsing PNMessageData") decrypted
+          pure (LB.length $ J.encode n, times received)
+        fitting = notices $ replicate 6 $ server 60 1
+        long = notices $ replicate 6 $ server 61 1
+        newestOnly = notices $ replicate 5 (server 60 31) <> [server 60 1]
+    B.length (strEncode $ server 60 1) `shouldBe` 198
+    B.length (strEncode $ server 61 1) `shouldBe` 199
+    sent fitting `shouldReturn` (3940, times fitting)
+    sent long `shouldReturn` (3940, drop 1 $ times long)
+    sent newestOnly `shouldReturn` (3940, drop 5 $ times newestOnly)
+    either Just (const Nothing) (apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNMessage $ notices [server 60 41])) `shouldBe` Just C.CryptoLargeMsgError
