@@ -88,7 +88,8 @@ data NtfSubRec = NtfSubRec
     notifierKey :: NtfPrivateAuthKey,
     tokenId :: NtfTokenId,
     subStatus :: NtfSubStatus,
-    ntfServiceAssoc :: NtfAssociatedService -- Bool
+    ntfServiceAssoc :: NtfAssociatedService, -- Bool
+    ntfSubRing :: Bool
   }
   deriving (Show)
 
@@ -97,19 +98,19 @@ type ServerNtfSub = (NtfSubscriptionId, (NotifierId, NtfPrivateAuthKey))
 type NtfAssociatedService = Bool
 
 mkSubData :: NtfSubRec -> IO NtfSubData
-mkSubData NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus = status, ntfServiceAssoc = serviceAssoc} = do
+mkSubData NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus = status, ntfServiceAssoc = serviceAssoc, ntfSubRing} = do
   subStatus <- newTVarIO status
   ntfServiceAssoc <- newTVarIO serviceAssoc
-  pure NtfSubData {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc}
+  pure NtfSubData {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc, ntfSubRing}
 
 mkSubRec :: NtfSubData -> IO NtfSubRec
-mkSubRec NtfSubData {ntfSubId, smpQueue, notifierKey, tokenId, subStatus = status, ntfServiceAssoc = serviceAssoc} = do
+mkSubRec NtfSubData {ntfSubId, smpQueue, notifierKey, tokenId, subStatus = status, ntfServiceAssoc = serviceAssoc, ntfSubRing} = do
   subStatus <- readTVarIO status
   ntfServiceAssoc <- readTVarIO serviceAssoc
-  pure NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc}
+  pure NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc, ntfSubRing}
 
 instance StrEncoding NtfSubRec where
-  strEncode NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc} =
+  strEncode NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc, ntfSubRing} =
     B.unwords
       [ "subId=" <> strEncode ntfSubId,
         "smpQueue=" <> strEncode smpQueue,
@@ -118,6 +119,7 @@ instance StrEncoding NtfSubRec where
         "subStatus=" <> strEncode subStatus,
         "serviceAssoc=" <> strEncode ntfServiceAssoc
       ]
+      <> if ntfSubRing then " ring=" <> strEncode ntfSubRing else ""
   strP = do
     ntfSubId <- "subId=" *> strP_
     smpQueue <- "smpQueue=" *> strP_
@@ -125,4 +127,5 @@ instance StrEncoding NtfSubRec where
     tokenId <- "tknId=" *> strP_
     subStatus <- "subStatus=" *> strP
     ntfServiceAssoc <- fromMaybe False <$> optional (" serviceAssoc=" *> strP)
-    pure NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc}
+    ntfSubRing <- fromMaybe False <$> optional (" ring=" *> strP)
+    pure NtfSubRec {ntfSubId, smpQueue, notifierKey, tokenId, subStatus, ntfServiceAssoc, ntfSubRing}

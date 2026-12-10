@@ -25,13 +25,16 @@ import qualified Data.Aeson.Types as JT
 import Data.ByteString.Builder (lazyByteString)
 import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
+import qualified Data.CaseInsensitive as CI
 import Data.List.NonEmpty (NonEmpty)
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as M
 import Data.Text (Text)
 import Database.PostgreSQL.Simple (ConnectInfo (..), defaultConnectInfo)
 import GHC.Generics (Generic)
 import Network.HTTP.Types (Status)
 import qualified Network.HTTP.Types as N
+import qualified Network.HPACK.Token as HT
 import qualified Network.HTTP2.Server as H
 import Network.Socket
 import SMPClient (defaultStartOptions, ntfTestPort, ntfTestServerCredentials, prevRange, serverBracket)
@@ -157,7 +160,8 @@ ntfServerCfg =
       prometheusMetricsFile = ntfTestPrometheusMetricsFile,
       ntfServerVRange = supportedServerNTFVRange,
       transportConfig = mkTransportServerConfig True (Just alpnSupportedNTFHandshakes) False,
-      startOptions = defaultStartOptions
+      startOptions = defaultStartOptions,
+      ringLimits = defaultRingLimits
     }
 
 ntfServerCfgVPrev :: NtfServerConfig
@@ -214,7 +218,14 @@ ntfTest :: Transport c => TProxy c 'TServer -> (THandleNTF c 'TClient -> IO ()) 
 ntfTest _ test' = runNtfTest test' `shouldReturn` ()
 
 data APNSMockRequest = APNSMockRequest
-  { notification :: APNSNotification
+  { notification :: APNSNotification,
+    rawBody :: ByteString
+  }
+
+-- | A VoIP push as the mock received it: its headers, lower-case names, and its body.
+data APNSMockRing = APNSMockRing
+  { ringHeaders :: [(ByteString, ByteString)],
+    ringBody :: ByteString
   }
 
 data APNSMockResponse = APNSRespOk | APNSRespError Status Text
@@ -222,6 +233,8 @@ data APNSMockResponse = APNSRespOk | APNSRespError Status Text
 data APNSMockServer = APNSMockServer
   { action :: Async (),
     notifications :: TM.TMap ByteString (TBQueue APNSMockRequest),
+    rings :: TM.TMap ByteString (TBQueue APNSMockRing),
+    ringResponses :: TM.TMap ByteString APNSMockResponse,
     http2Server :: HTTP2Server
   }
 
@@ -272,23 +285,30 @@ getAPNSMockServer :: HTTP2ServerConfig -> IO APNSMockServer
 getAPNSMockServer config@HTTP2ServerConfig {qSize} = do
   http2Server <- getHTTP2Server config
   notifications <- TM.emptyIO
-  action <- async $ runAPNSMockServer notifications http2Server
-  pure APNSMockServer {action, notifications, http2Server}
+  rings <- TM.emptyIO
+  ringResponses <- TM.emptyIO
+  action <- async $ runAPNSMockServer notifications rings ringResponses http2Server
+  pure APNSMockServer {action, notifications, rings, ringResponses, http2Server}
   where
-    runAPNSMockServer notifications HTTP2Server {reqQ} = forever $ do
+    runAPNSMockServer notifications rings ringResponses HTTP2Server {reqQ} = forever $ do
       HTTP2Request {request, reqBody = HTTP2Body {bodyHead}, sendResponse} <- atomically $ readTBQueue reqQ
       let sendApnsResponse = \case
             APNSRespOk -> sendResponse $ H.responseNoBody N.ok200 []
             APNSRespError status reason ->
               sendResponse . H.responseBuilder status [] . lazyByteString $ J.encode APNSErrorResponse {reason}
-      case J.decodeStrict' bodyHead of
-        Just notification -> do
+          headers = map (\(t, v) -> (CI.foldedCase $ HT.tokenKey t, v)) $ fst $ H.requestHeaders request
+          newQueue m token = newTBQueue qSize >>= \q -> TM.insert token q m >> pure q
+      case (lookup "apns-push-type" headers, J.decodeStrict' bodyHead) of
+        (Just "voip", _) -> do
           Just token <- pure $ B.stripPrefix "/3/device/" =<< H.requestPath request
-          q <- atomically $ TM.lookup token notifications >>= maybe (newTokenQueue token) pure
-          atomically $ writeTBQueue q APNSMockRequest {notification}
+          q <- atomically $ TM.lookup token rings >>= maybe (newQueue rings token) pure
+          atomically $ writeTBQueue q APNSMockRing {ringHeaders = headers, ringBody = bodyHead}
+          sendApnsResponse . fromMaybe APNSRespOk =<< TM.lookupIO token ringResponses
+        (_, Just notification) -> do
+          Just token <- pure $ B.stripPrefix "/3/device/" =<< H.requestPath request
+          q <- atomically $ TM.lookup token notifications >>= maybe (newQueue notifications token) pure
+          atomically $ writeTBQueue q APNSMockRequest {notification, rawBody = bodyHead}
           sendApnsResponse APNSRespOk
-          where
-            newTokenQueue token = newTBQueue qSize >>= \q -> TM.insert token q notifications >> pure q
         _ -> do
           putStrLn $ "runAPNSMockServer J.decodeStrict' error, reqBody: " <> show bodyHead
           sendApnsResponse $ APNSRespError N.badRequest400 "bad_request_body"
@@ -296,6 +316,10 @@ getAPNSMockServer config@HTTP2ServerConfig {qSize} = do
 getMockNotification :: MonadIO m => APNSMockServer -> DeviceToken -> m APNSMockRequest
 getMockNotification APNSMockServer {notifications} (DeviceToken _ token) = do
   atomically $ TM.lookup token notifications >>= maybe retry readTBQueue
+
+getMockRing :: MonadIO m => APNSMockServer -> ByteString -> m APNSMockRing
+getMockRing APNSMockServer {rings} token =
+  atomically $ TM.lookup token rings >>= maybe retry readTBQueue
 
 getAnyMockNotification :: MonadIO m => APNSMockServer -> m APNSMockRequest
 getAnyMockNotification APNSMockServer {notifications} = do

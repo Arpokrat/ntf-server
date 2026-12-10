@@ -95,7 +95,8 @@ data NtfSubData = NtfSubData
     notifierKey :: NtfPrivateAuthKey,
     tokenId :: NtfTokenId,
     subStatus :: TVar NtfSubStatus,
-    ntfServiceAssoc :: TVar Bool
+    ntfServiceAssoc :: TVar Bool,
+    ntfSubRing :: Bool
   }
 
 ntfSubServer :: NtfSubData -> SMPServer

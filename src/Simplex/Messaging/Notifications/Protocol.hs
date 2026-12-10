@@ -32,6 +32,10 @@ module Simplex.Messaging.Notifications.Protocol
     NtfSubStatus (..),
     NtfTknStatus (..),
     NTInvalidReason (..),
+    RingToken (..),
+    RingTokenOp (..),
+    RingTknStatus (..),
+    RingInvalidReason (..),
     encodePNMessages,
     pnMessagesP,
     subscribeNtfStatuses,
@@ -92,7 +96,9 @@ data NtfCommandTag (e :: NtfEntity) where
   TRPL_ :: NtfCommandTag 'Token
   TDEL_ :: NtfCommandTag 'Token
   TCRN_ :: NtfCommandTag 'Token
+  TRNG_ :: NtfCommandTag 'Token
   SNEW_ :: NtfCommandTag 'Subscription
+  RNEW_ :: NtfCommandTag 'Subscription
   SCHK_ :: NtfCommandTag 'Subscription
   SDEL_ :: NtfCommandTag 'Subscription
   PING_ :: NtfCommandTag 'Subscription
@@ -109,7 +115,9 @@ instance NtfEntityI e => Encoding (NtfCommandTag e) where
     TRPL_ -> "TRPL"
     TDEL_ -> "TDEL"
     TCRN_ -> "TCRN"
+    TRNG_ -> "TRNG"
     SNEW_ -> "SNEW"
+    RNEW_ -> "RNEW"
     SCHK_ -> "SCHK"
     SDEL_ -> "SDEL"
     PING_ -> "PING"
@@ -127,7 +135,9 @@ instance ProtocolMsgTag NtfCmdTag where
     "TRPL" -> Just $ NCT SToken TRPL_
     "TDEL" -> Just $ NCT SToken TDEL_
     "TCRN" -> Just $ NCT SToken TCRN_
+    "TRNG" -> Just $ NCT SToken TRNG_
     "SNEW" -> Just $ NCT SSubscription SNEW_
+    "RNEW" -> Just $ NCT SSubscription RNEW_
     "SCHK" -> Just $ NCT SSubscription SCHK_
     "SDEL" -> Just $ NCT SSubscription SDEL_
     "PING" -> Just $ NCT SSubscription PING_
@@ -206,8 +216,10 @@ data NtfCommand (e :: NtfEntity) where
   TDEL :: NtfCommand 'Token
   -- | enable periodic background notification to fetch the new messages - interval is in minutes, minimum is 20, 0 to disable
   TCRN :: Word16 -> NtfCommand 'Token
+  TRNG :: RingTokenOp -> NtfCommand 'Token
   -- | create SMP subscription
   SNEW :: NewNtfEntity 'Subscription -> NtfCommand 'Subscription
+  RNEW :: NewNtfEntity 'Subscription -> NtfCommand 'Subscription
   -- | check SMP subscription status (response is SUB)
   SCHK :: NtfCommand 'Subscription
   -- | delete SMP subscription
@@ -230,7 +242,9 @@ instance NtfEntityI e => ProtocolEncoding NTFVersion ErrorType (NtfCommand e) wh
     TRPL tkn -> e (TRPL_, ' ', tkn)
     TDEL -> e TDEL_
     TCRN int -> e (TCRN_, ' ', int)
+    TRNG op -> e (TRNG_, ' ', op)
     SNEW newSub -> e (SNEW_, ' ', newSub)
+    RNEW newSub -> e (RNEW_, ' ', newSub)
     SCHK -> e SCHK_
     SDEL -> e SDEL_
     PING -> e PING_
@@ -247,6 +261,7 @@ instance NtfEntityI e => ProtocolEncoding NTFVersion ErrorType (NtfCommand e) wh
     -- TNEW and SNEW must have signature but NOT token/subscription IDs
     TNEW {} -> sigNoEntity
     SNEW {} -> sigNoEntity
+    RNEW {} -> sigNoEntity
     PING
       | isNothing auth && B.null entityId -> Right cmd
       | otherwise -> Left $ CMD HAS_AUTH
@@ -273,9 +288,11 @@ instance ProtocolEncoding NTFVersion ErrorType NtfCmd where
         TRPL_ -> TRPL <$> _smpP
         TDEL_ -> pure TDEL
         TCRN_ -> TCRN <$> _smpP
+        TRNG_ -> TRNG <$> _smpP
     NCT SSubscription tag ->
       NtfCmd SSubscription <$> case tag of
         SNEW_ -> SNEW <$> _smpP
+        RNEW_ -> RNEW <$> _smpP
         SCHK_ -> pure SCHK
         SDEL_ -> pure SDEL
         PING_ -> pure PING
@@ -293,6 +310,7 @@ data NtfResponseTag
   | NRTkn_
   | NRSub_
   | NRPong_
+  | NRRingTkn_
   deriving (Show)
 
 instance Encoding NtfResponseTag where
@@ -304,6 +322,7 @@ instance Encoding NtfResponseTag where
     NRTkn_ -> "TKN"
     NRSub_ -> "SUB"
     NRPong_ -> "PONG"
+    NRRingTkn_ -> "RTKN"
   smpP = messageTagP
 
 instance ProtocolMsgTag NtfResponseTag where
@@ -315,6 +334,7 @@ instance ProtocolMsgTag NtfResponseTag where
     "TKN" -> Just NRTkn_
     "SUB" -> Just NRSub_
     "PONG" -> Just NRPong_
+    "RTKN" -> Just NRRingTkn_
     _ -> Nothing
 
 data NtfResponse
@@ -325,6 +345,7 @@ data NtfResponse
   | NRTkn NtfTknStatus
   | NRSub NtfSubStatus
   | NRPong
+  | NRRingTkn RingTknStatus
   deriving (Show)
 
 instance ProtocolEncoding NTFVersion ErrorType NtfResponse where
@@ -343,6 +364,7 @@ instance ProtocolEncoding NTFVersion ErrorType NtfResponse where
               _ -> stat
     NRSub stat -> e (NRSub_, ' ', stat)
     NRPong -> e NRPong_
+    NRRingTkn stat -> e (NRRingTkn_, ' ', stat)
     where
       e :: Encoding a => a -> ByteString
       e = smpEncode
@@ -355,6 +377,7 @@ instance ProtocolEncoding NTFVersion ErrorType NtfResponse where
     NRTkn_ -> NRTkn <$> _smpP
     NRSub_ -> NRSub <$> _smpP
     NRPong_ -> pure NRPong
+    NRRingTkn_ -> NRRingTkn <$> _smpP
 
   fromProtocolError = \case
     PECmdSyntax -> CMD SYNTAX
@@ -644,6 +667,65 @@ instance ToJSON NtfTknStatus where
 
 instance FromJSON NtfTknStatus where
   parseJSON = J.withText "NtfTknStatus" $ either fail pure . smpDecode . encodeUtf8
+
+-- | The PushKit token of a registration: lower-case hexadecimal text, as the device token, since it ends the APNs request path.
+newtype RingToken = RingToken ByteString
+  deriving (Eq, Show)
+
+instance Encoding RingToken where
+  smpEncode (RingToken t) = smpEncode t
+  smpP = smpP >>= \t -> if validRingToken t then pure (RingToken t) else fail "bad RingToken"
+    where
+      validRingToken t = not (B.null t) && even (B.length t) && B.all (`B.elem` "0123456789abcdef") t
+
+data RingTokenOp = RTOSet RingToken | RTODelete | RTOGet
+  deriving (Eq, Show)
+
+instance Encoding RingTokenOp where
+  smpEncode = \case
+    RTOSet t -> smpEncode ('S', t)
+    RTODelete -> "D"
+    RTOGet -> "G"
+  smpP =
+    A.anyChar >>= \case
+      'S' -> RTOSet <$> smpP
+      'D' -> pure RTODelete
+      'G' -> pure RTOGet
+      _ -> fail "bad RingTokenOp"
+
+data RingTknStatus = RTSNone | RTSActive | RTSInvalid RingInvalidReason
+  deriving (Eq, Show)
+
+instance Encoding RingTknStatus where
+  smpEncode = \case
+    RTSNone -> "NONE"
+    RTSActive -> "ACTIVE"
+    RTSInvalid r -> "INVALID," <> smpEncode r
+  smpP =
+    A.takeTill (\c -> c == ' ' || c == ',') >>= \case
+      "NONE" -> pure RTSNone
+      "ACTIVE" -> pure RTSActive
+      "INVALID" -> RTSInvalid <$> (A.char ',' *> smpP)
+      _ -> fail "bad RingTknStatus"
+
+data RingInvalidReason = RIRBadToken | RIRTokenNotForTopic | RIRTopicDisallowed | RIRExpiredToken | RIRUnregistered
+  deriving (Eq, Show)
+
+instance Encoding RingInvalidReason where
+  smpEncode = \case
+    RIRBadToken -> "BAD"
+    RIRTokenNotForTopic -> "TOPIC"
+    RIRTopicDisallowed -> "DISALLOWED"
+    RIRExpiredToken -> "EXPIRED"
+    RIRUnregistered -> "UNREGISTERED"
+  smpP =
+    A.takeTill (== ' ') >>= \case
+      "BAD" -> pure RIRBadToken
+      "TOPIC" -> pure RIRTokenNotForTopic
+      "DISALLOWED" -> pure RIRTopicDisallowed
+      "EXPIRED" -> pure RIRExpiredToken
+      "UNREGISTERED" -> pure RIRUnregistered
+      _ -> fail "bad RingInvalidReason"
 
 checkEntity :: forall t e e'. (NtfEntityI e, NtfEntityI e') => t e' -> Either String (t e)
 checkEntity c = case testEquality (sNtfEntity @e) (sNtfEntity @e') of

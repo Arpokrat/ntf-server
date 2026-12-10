@@ -4,6 +4,7 @@ module Simplex.Messaging.Notifications.Server.Push.APNS.Internal
   ( hApnsTopic,
     hApnsPushType,
     hApnsPriority,
+    hApnsExpiration,
     apnsJSONOptions,
   ) where
 
@@ -20,6 +21,9 @@ hApnsPushType = CI.mk "apns-push-type"
 
 hApnsPriority :: HeaderName
 hApnsPriority = CI.mk "apns-priority"
+
+hApnsExpiration :: HeaderName
+hApnsExpiration = CI.mk "apns-expiration"
 
 apnsJSONOptions :: J.Options
 apnsJSONOptions = defaultJSON {J.sumEncoding = J.UntaggedValue, J.fieldLabelModifier = J.camelTo2 '-'}

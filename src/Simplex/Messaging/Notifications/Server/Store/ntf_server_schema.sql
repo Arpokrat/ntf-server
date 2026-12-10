@@ -198,7 +198,8 @@ CREATE TABLE ntf_server.subscriptions (
     smp_notifier_id bytea NOT NULL,
     smp_notifier_key bytea NOT NULL,
     status text NOT NULL,
-    ntf_service_assoc boolean DEFAULT false NOT NULL
+    ntf_service_assoc boolean DEFAULT false NOT NULL,
+    ring boolean DEFAULT false NOT NULL
 );
 
 
@@ -214,7 +215,9 @@ CREATE TABLE ntf_server.tokens (
     reg_code bytea NOT NULL,
     cron_interval bigint NOT NULL,
     cron_sent_at bigint,
-    updated_at bigint
+    updated_at bigint,
+    ring_token bytea,
+    ring_invalid_reason text
 );
 
 
@@ -269,6 +272,10 @@ CREATE INDEX idx_subscriptions_smp_server_id_ntf_service_status ON ntf_server.su
 
 
 CREATE INDEX idx_subscriptions_token_id ON ntf_server.subscriptions USING btree (token_id);
+
+
+
+CREATE INDEX idx_tokens_push_provider_ring_token ON ntf_server.tokens USING btree (push_provider, ring_token) WHERE (ring_token IS NOT NULL);
 
 
 

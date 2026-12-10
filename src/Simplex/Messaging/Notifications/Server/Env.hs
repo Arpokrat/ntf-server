@@ -19,6 +19,11 @@ module Simplex.Messaging.Notifications.Server.Env
     PushWorkerVar,
     NtfRequest (..),
     NtfServerClient (..),
+    RingLimits (..),
+    RingLimiter,
+    defaultRingLimits,
+    newRingLimiter,
+    allowRing,
     defaultInactiveClientExpiration,
     newNtfServerEnv,
     newNtfSubscriber,
@@ -38,6 +43,8 @@ import Data.Functor (($>))
 import Data.Int (Int64)
 import Simplex.Messaging.Agent.RetryInterval
 import Data.List.NonEmpty (NonEmpty)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.Clock.System (SystemTime)
@@ -99,8 +106,58 @@ data NtfServerConfig = NtfServerConfig
     prometheusMetricsFile :: FilePath,
     ntfServerVRange :: VersionRangeNTF,
     transportConfig :: TransportServerConfig,
-    startOptions :: StartOptions
+    startOptions :: StartOptions,
+    ringLimits :: RingLimits
   }
+
+-- | The most VoIP pushes sent for one ring subscription and for one token, in the last minute and in the last hour.
+data RingLimits = RingLimits
+  { subRingsPerMinute :: Int,
+    subRingsPerHour :: Int,
+    tokenRingsPerMinute :: Int,
+    tokenRingsPerHour :: Int
+  }
+
+defaultRingLimits :: RingLimits
+defaultRingLimits =
+  RingLimits
+    { subRingsPerMinute = 3,
+      subRingsPerHour = 20,
+      tokenRingsPerMinute = 10,
+      tokenRingsPerHour = 60
+    }
+
+-- | The times of the VoIP pushes of the last hour, per ring subscription and per token, in memory only.
+data RingLimiter = RingLimiter
+  { limits :: RingLimits,
+    subRings :: TVar (M.Map NtfSubscriptionId [Int64]),
+    tokenRings :: TVar (M.Map NtfTokenId [Int64])
+  }
+
+newRingLimiter :: RingLimits -> IO RingLimiter
+newRingLimiter limits = RingLimiter limits <$> newTVarIO M.empty <*> newTVarIO M.empty
+
+-- | Records a ring at time now (seconds) and allows it, unless the subscription or the token is over its limits.
+allowRing :: RingLimiter -> Int64 -> NtfTokenId -> NtfSubscriptionId -> STM Bool
+allowRing RingLimiter {limits = RingLimits {subRingsPerMinute, subRingsPerHour, tokenRingsPerMinute, tokenRingsPerHour}, subRings, tokenRings} now tknId subId = do
+  subTimes <- recent subId subRings
+  tknTimes <- recent tknId tokenRings
+  let allowed = within subRingsPerMinute subRingsPerHour subTimes && within tokenRingsPerMinute tokenRingsPerHour tknTimes
+  when allowed $ do
+    record subId subTimes subRings
+    record tknId tknTimes tokenRings
+  pure allowed
+  where
+    recent :: Ord k => k -> TVar (M.Map k [Int64]) -> STM [Int64]
+    recent k v = filter (> now - 3600) . fromMaybe [] . M.lookup k <$> readTVar v
+    within perMinute perHour ts = length (filter (> now - 60) ts) < perMinute && length ts < perHour
+    record :: Ord k => k -> [Int64] -> TVar (M.Map k [Int64]) -> STM ()
+    record k ts v = do
+      m <- M.insert k (now : ts) <$> readTVar v
+      writeTVar v $! if M.size m > 1024 then M.mapMaybe lastHour m else m
+    lastHour ts = case filter (> now - 3600) ts of
+      [] -> Nothing
+      ts' -> Just ts'
 
 defaultInactiveClientExpiration :: ExpirationConfig
 defaultInactiveClientExpiration =
@@ -121,14 +178,14 @@ data NtfEnv = NtfEnv
   }
 
 newNtfServerEnv :: NtfServerConfig -> IO NtfEnv
-newNtfServerEnv config@NtfServerConfig {pushQSize, smpAgentCfg, apnsConfig, dbStoreConfig, ntfCredentials, useServiceCreds} = do
+newNtfServerEnv config@NtfServerConfig {pushQSize, smpAgentCfg, apnsConfig, dbStoreConfig, ntfCredentials, useServiceCreds, ringLimits} = do
   random <- C.newRandom
   store <- newNtfDbStore dbStoreConfig
   tlsServerCreds <- loadServerCredential ntfCredentials
   XV.Fingerprint fp <- loadFingerprint ntfCredentials
   let dbService = if useServiceCreds then Just $ mkDbService random store else Nothing
   subscriber <- newNtfSubscriber smpAgentCfg dbService random
-  pushServer <- newNtfPushServer pushQSize apnsConfig
+  pushServer <- newNtfPushServer pushQSize apnsConfig ringLimits
   serverStats <- newNtfServerStats =<< getCurrentTime
   pure NtfEnv {config, subscriber, pushServer, store, random, tlsServerCreds, serverIdentity = C.KeyHash fp, serverStats}
   where
@@ -179,7 +236,8 @@ data NtfPushServer = NtfPushServer
     pushQSize :: Natural,
     pushClients :: TMap PushProvider PushClientVar,
     pushClientSeq :: TVar Int,
-    apnsConfig :: APNSPushClientConfig
+    apnsConfig :: APNSPushClientConfig,
+    ringLimiter :: RingLimiter
   }
 
 data PushWorker = PushWorker
@@ -192,13 +250,14 @@ type PushWorkerVar = SessionVar PushWorker
 -- The Either communicates client-creation failure from the winner to the waiters.
 type PushClientVar = SessionVar (Either E.SomeException PushProviderClient)
 
-newNtfPushServer :: Natural -> APNSPushClientConfig -> IO NtfPushServer
-newNtfPushServer pushQSize apnsConfig = do
+newNtfPushServer :: Natural -> APNSPushClientConfig -> RingLimits -> IO NtfPushServer
+newNtfPushServer pushQSize apnsConfig ringLimits = do
   pushWorkers <- TM.emptyIO
   pushWorkerSeq <- newTVarIO 0
   pushClients <- TM.emptyIO
   pushClientSeq <- newTVarIO 0
-  pure NtfPushServer {pushWorkers, pushWorkerSeq, pushQSize, pushClients, pushClientSeq, apnsConfig}
+  ringLimiter <- newRingLimiter ringLimits
+  pure NtfPushServer {pushWorkers, pushWorkerSeq, pushQSize, pushClients, pushClientSeq, apnsConfig, ringLimiter}
 
 -- | Single-flight access to the per-provider push client with bounded retry.
 -- The returned PushClientVar is the handle retryDeliver passes to removeSessVar to evict
@@ -233,6 +292,7 @@ waitForPushClient v =
 
 data NtfRequest
   = NtfReqNew CorrId ANewNtfEntity
+  | NtfReqNewRing CorrId (NewNtfEntity 'Subscription)
   | forall e. NtfEntityI e => NtfReqCmd (SNtfEntity e) (NtfEntityRec e) (Transmission (NtfCommand e))
   | NtfReqPing CorrId NtfEntityId
 

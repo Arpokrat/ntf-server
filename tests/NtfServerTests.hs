@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE PatternSynonyms #-}
@@ -13,9 +14,10 @@
 
 module NtfServerTests where
 
-import Control.Concurrent (threadDelay)
+import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import qualified Control.Exception as E
-import Control.Monad (forM_, void)
+import Control.Logger.Simple (LogConfig (..), LogLevel (..), setLogLevel, withGlobalLogging)
+import Control.Monad (forM_, forever, void)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Types as JT
 import Data.Bifunctor (first)
@@ -24,6 +26,8 @@ import qualified Data.ByteString.Base64.URL as U
 import Data.ByteString.Char8 (ByteString)
 import qualified Data.ByteString.Char8 as B
 import qualified Data.ByteString.Lazy as LB
+import qualified Data.Aeson.KeyMap as JM
+import qualified Network.HTTP.Types as N
 import Data.List (isInfixOf)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as L
@@ -54,13 +58,14 @@ import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String (StrEncoding (..))
 import Simplex.Messaging.Notifications.Protocol
 import Simplex.Messaging.Notifications.Server (runNtfServerBlocking)
-import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..))
+import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..), RingLimits (..), allowRing, newRingLimiter)
 import Simplex.Messaging.Notifications.Server.Push.APNS
 import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
 import Simplex.Messaging.Notifications.Transport (THandleNTF)
 import Simplex.Messaging.Parsers (parse, parseAll)
 import Simplex.Messaging.Protocol hiding (notification)
 import Simplex.Messaging.Server.Env.STM (AStoreType)
+import qualified Simplex.Messaging.TMap as TM
 import Simplex.Messaging.Transport
 import Simplex.Messaging.Transport.Client (TransportHost (..))
 import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
@@ -95,6 +100,11 @@ ntfServerTests ps@(t, _) = do
   describe "Token deleted from the database" $ do
     testDeletedTokenGetsNoPush ps
     testDeletedTokenRegistersAgain ps
+  describe "Ring subscriptions" $ do
+    testRingCommands ps
+    testRingPush ps
+    testRingRefusals ps
+    testRingLimits ps
 
 ntfSyntaxTests :: ASrvTransport -> Spec
 ntfSyntaxTests (ATransport t) = do
@@ -104,7 +114,28 @@ ntfSyntaxTests (ATransport t) = do
     it "many parameters" $ (sampleSig, "cdab", "", (TNEW_, (' ', '\x01', 'A'), ('T', 'A', 'T', "abcd" :: ByteString), samplePubKey, sampleDhPubKey)) >#> ("", "cdab", "", NRErr $ CMD SYNTAX)
     it "no signature" $ ("", "dabc", "", (TNEW_, ' ', ('T', 'A', 'T', "abcd" :: ByteString), samplePubKey, sampleDhPubKey)) >#> ("", "dabc", "", NRErr $ CMD NO_AUTH)
     it "token ID" $ (sampleSig, "abcd", "12345678", (TNEW_, ' ', ('T', 'A', 'T', "abcd" :: ByteString), samplePubKey, sampleDhPubKey)) >#> ("", "abcd", "12345678", NRErr $ CMD HAS_AUTH)
+  describe "TRNG" $ do
+    it "no parameters" $ (sampleSig, "bcda", "12345678", TRNG_) >#> ("", "bcda", "12345678", NRErr $ CMD SYNTAX)
+    it "unknown operation" $ (sampleSig, "cdab", "12345678", (TRNG_, ' ', 'X')) >#> ("", "cdab", "12345678", NRErr $ CMD SYNTAX)
+    it "upper-case token" $ (sampleSig, "dabc", "12345678", (TRNG_, ' ', 'S', "ABCD" :: ByteString)) >#> ("", "dabc", "12345678", NRErr $ CMD SYNTAX)
+    it "odd token length" $ (sampleSig, "abcd", "12345678", (TRNG_, ' ', 'S', "abc" :: ByteString)) >#> ("", "abcd", "12345678", NRErr $ CMD SYNTAX)
+    it "empty token" $ (sampleSig, "bcda", "12345678", (TRNG_, ' ', 'S', "" :: ByteString)) >#> ("", "bcda", "12345678", NRErr $ CMD SYNTAX)
+    it "trailing bytes" $ (sampleSig, "cdab", "12345678", (TRNG_, ' ', 'G', 'x')) >#> ("", "cdab", "12345678", NRErr $ CMD SYNTAX)
+    it "no signature" $ ("", "dabc", "12345678", (TRNG_, ' ', 'G')) >#> ("", "dabc", "12345678", NRErr $ CMD NO_AUTH)
+    it "no token ID" $ (sampleSig, "abcd", "", (TRNG_, ' ', 'G')) >#> ("", "abcd", "", NRErr $ CMD NO_AUTH)
+  describe "RNEW" $ do
+    it "no parameters" $ (sampleSig, "bcda", "", RNEW_) >#> ("", "bcda", "", NRErr $ CMD SYNTAX)
+    it "no signature" $ do
+      newSub <- sampleNewSub
+      ("", "cdab", "", (RNEW_, ' ', newSub)) >#> ("", "cdab", "", NRErr $ CMD NO_AUTH)
+    it "subscription ID" $ do
+      newSub <- sampleNewSub
+      (sampleSig, "dabc", "12345678", (RNEW_, ' ', newSub)) >#> ("", "dabc", "12345678", NRErr $ CMD HAS_AUTH)
   where
+    sampleNewSub = do
+      g <- C.newRandom
+      (_, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+      pure $ NewNtfSub (EntityId "12345678") (SMPQueueNtf (SMPServer SMP.testHost SMP.testPort SMP.testKeyHash) (EntityId "abcd")) nKey
     (>#>) ::
       Encoding smp =>
       (Maybe TAuthorizations, ByteString, ByteString, smp) ->
@@ -800,3 +831,343 @@ ntfPushSizeTests = do
     sent long `shouldReturn` (3940, drop 1 $ times long)
     sent newestOnly `shouldReturn` (3940, drop 5 $ times newestOnly)
     either Just (const Nothing) (apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNMessage $ notices [server 60 41])) `shouldBe` Just C.CryptoLargeMsgError
+  it "should give a ring one VoIP push of 3860 bytes, an empty aps and the ring queue's notice alone in its box, whatever the notice's address" $ do
+    g <- C.newRandom
+    (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
+    nonce <- atomically $ C.randomCbNonce g
+    let apnsCfg = defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00"
+        dhSecret = C.dh' dhPub dhPriv
+        tkn =
+          NtfTknRec
+            { ntfTknId = EntityId $ B.replicate 24 't',
+              token = DeviceToken PPApnsProd $ B.replicate 64 'a',
+              tknStatus = NTActive,
+              tknVerifyKey = tknPub,
+              tknDhPrivKey = dhPriv,
+              tknDhSecret = dhSecret,
+              tknRegCode = NtfRegCode $ B.replicate 32 'c',
+              tknCronInterval = 0,
+              tknUpdatedAt = Nothing
+            }
+        server :: Int -> Int -> SMPServer
+        server label onions =
+          let domain = B.replicate label 'r' <> "." <> B.replicate 11 's' <> ".example.com"
+              hosts = B.intercalate "," $ domain : replicate onions (B.replicate 56 'o' <> ".onion")
+              Right srv = strDecode $ "smp://" <> strEncode SMP.testKeyHash <> "@" <> hosts
+           in srv
+        notice srv = PNMessageData {smpQueue = SMPQueueNtf srv (EntityId $ B.replicate 24 'n'), ntfTs = MkSystemTime 9999999999 0, nmsgNonce = nonce, encNMsgMeta = B.replicate 144 'm'}
+        ringPush srv = apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNRing (RingToken $ B.replicate 64 'b') (notice srv))
+        sent srv = do
+          Right n@APNSNotification {aps = APNSVoIP, notificationData = Just v@(J.Object fields)} <- pure $ ringPush srv
+          JM.keys fields `shouldMatchList` ["nonce", "ring"]
+          Right nonce' <- pure $ C.cbNonce <$> v .-> "nonce"
+          Right box <- pure $ v .-> "ring"
+          Right decrypted <- pure $ C.cbDecrypt dhSecret nonce' box
+          Right (PNMessageData {smpQueue = SMPQueueNtf srv' _} :| rest) <- pure $ parse pnMessagesP (AP.INTERNAL "error parsing PNMessageData") decrypted
+          (srv', length rest) `shouldBe` (srv, 0)
+          J.toJSON n `shouldBe` J.object ["aps" J..= J.object [], "notificationData" J..= v]
+          pure $ LB.length $ J.encode n
+    B.length (strEncode $ server 60 1) `shouldBe` 198
+    B.length (strEncode $ server 75 38) `shouldBe` 2544
+    sent (server 60 1) `shouldReturn` 3860
+    sent (server 75 38) `shouldReturn` 3860
+    either Just (const Nothing) (ringPush $ server 76 38) `shouldBe` Just C.CryptoLargeMsgError
+
+ringServer :: SMPServer
+ringServer = SMPServer SMP.testHost SMP.testPort SMP.testKeyHash
+
+verifiedToken :: Transport c => THandleNTF c 'TClient -> APNSMockServer -> ByteString -> IO (C.APrivateAuthKey, C.DhSecretX25519, NtfEntityId)
+verifiedToken nh apns token = do
+  (tknKey, dhSecret, tId, code) <- registerToken nh apns token
+  RespNtf "v" _ NROk <- signSendRecvNtf nh tknKey ("v", tId, TVFY code)
+  pure (tknKey, dhSecret, tId)
+
+waitSubActive :: Transport c => THandleNTF c 'TClient -> C.APrivateAuthKey -> NtfSubscriptionId -> IO ()
+waitSubActive nh tknKey subId = loop (100 :: Int)
+  where
+    loop n =
+      signSendRecvNtf nh tknKey ("c", subId, SCHK) >>= \case
+        RespNtf "c" _ (NRSub NSActive) -> threadDelay 100000
+        _ | n > 0 -> threadDelay 100000 >> loop (n - 1)
+        r -> expectationFailure $ "subscription not active: " <> show r
+
+ringLimitsCfg :: RingLimits -> ASrvTransport -> NtfServerConfig
+ringLimitsCfg ringLimits t = ntfServerCfg {transports = [(ntfTestPort, t, False)], ringLimits}
+
+noLimits :: RingLimits
+noLimits = RingLimits {subRingsPerMinute = 100, subRingsPerHour = 100, tokenRingsPerMinute = 100, tokenRingsPerHour = 100}
+
+ringTokenStatus :: NtfEntityId -> IO (Bool, Maybe ByteString)
+ringTokenStatus tId =
+  E.bracket (PSQL.connect ntfTestServerDBConnectInfo) PSQL.close $ \db -> do
+    _ <- PSQL.execute_ db "SET search_path TO ntf_server"
+    [r] <- PSQL.query db "SELECT ring_token IS NULL, ring_invalid_reason FROM tokens WHERE token_id = ?" (PSQL.Only $ PSQL.Binary $ unEntityId tId)
+    pure r
+
+lastNtfsCount :: Maybe NtfSubscriptionId -> IO Int
+lastNtfsCount sub_ =
+  E.bracket (PSQL.connect ntfTestServerDBConnectInfo) PSQL.close $ \db -> do
+    _ <- PSQL.execute_ db "SET search_path TO ntf_server"
+    [PSQL.Only n] <- case sub_ of
+      Nothing -> PSQL.query_ db "SELECT count(*) FROM last_notifications"
+      Just subId -> PSQL.query db "SELECT count(*) FROM last_notifications WHERE subscription_id = ?" (PSQL.Only $ PSQL.Binary $ unEntityId subId)
+    pure n
+
+-- | The lines the notification server wrote, or that name the PushKit token, other than the periodic timer's own line and
+-- the debug lines of the client's TRNG commands.
+ringLogLines :: ByteString -> [ByteString] -> [ByteString]
+ringLogLines ringTkn = filter $ \l ->
+  any (`B.isInfixOf` l) ["src/Simplex/Messaging/Notifications/", "src/Simplex/Messaging/Client", ringTkn]
+    && not (any (`B.isInfixOf` l) ["Scheduled periodic notifications: ", "] TRNG - "])
+
+-- | Runs the action with every log line of the process, at debug level, written to a file, and returns the lines.
+withLogLines :: FilePath -> IO a -> IO (a, [ByteString])
+withLogLines f action = do
+  createDirectoryIfMissing True "tests/tmp"
+  r <- withGlobalLogging LogConfig {lc_file = Just f, lc_stderr = False} $ E.bracket_ (setLogLevel LogDebug) (setLogLevel testLogLevel) action
+  restoreStderrLogging
+  ls <- B.lines <$> B.readFile f
+  removeFile f
+  pure (r, ls)
+
+-- simple-logger keeps the closed file logger as the process's logger, and a closed logger blocks the thread that
+-- fills its buffer: a logger to stderr, as the test suite's, takes its place and stays open until the process ends.
+restoreStderrLogging :: IO ()
+restoreStderrLogging = do
+  installed <- newEmptyMVar
+  _ <- forkIO $ withGlobalLogging LogConfig {lc_file = Nothing, lc_stderr = True} $ putMVar installed () >> forever (threadDelay 1000000000)
+  takeMVar installed
+
+testRingCommands :: (ASrvTransport, AStoreType) -> Spec
+testRingCommands (ATransport t, msType) =
+  it "should attach a PushKit token to a verified registration only, and keep ring and message subscriptions apart" $ do
+    g <- C.newRandom
+    (sPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub2, nKey2) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (_, nKey') <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    let ringTkn = RingToken "0123456789abcdef"
+    withAPNSMockServer $ \apns ->
+      smpTest t msType $ \h ->
+        ntfTest t $ \nh -> do
+          (_, nIdRing, _) <- createNtfQueueNKEY h sPub nPub
+          (_, nIdMsg, _) <- createNtfQueueNKEY h sPub nPub2
+          let qRing = SMPQueueNtf ringServer nIdRing
+              qMsg = SMPQueueNtf ringServer nIdMsg
+          (tknKey, _, tId, code) <- registerToken nh apns "abcd"
+          RespNtf "1" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey ("1", tId, TRNG RTOGet)
+          RespNtf "2" _ (NRErr (CMD PROHIBITED)) <- signSendRecvNtf nh tknKey ("2", tId, TRNG $ RTOSet ringTkn)
+          RespNtf "3" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey ("3", tId, TRNG RTOGet)
+          RespNtf "4" _ NROk <- signSendRecvNtf nh tknKey ("4", tId, TVFY code)
+          RespNtf "5" tId5 (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("5", tId, TRNG $ RTOSet ringTkn)
+          tId5 `shouldBe` tId
+          RespNtf "6" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("6", tId, TRNG RTOGet)
+          ringTokenStatus tId `shouldReturn` (False, Nothing)
+          RespNtf "7" NoEntity (NRSubId ringSubId) <- signSendRecvNtf nh tknKey ("7", NoEntity, RNEW $ NewNtfSub tId qRing nKey)
+          RespNtf "8" NoEntity (NRSubId ringSubId') <- signSendRecvNtf nh tknKey ("8", NoEntity, RNEW $ NewNtfSub tId qRing nKey)
+          ringSubId' `shouldBe` ringSubId
+          RespNtf "9" NoEntity (NRErr (CMD PROHIBITED)) <- signSendRecvNtf nh tknKey ("9", NoEntity, SNEW $ NewNtfSub tId qRing nKey)
+          RespNtf "10" NoEntity (NRErr AUTH) <- signSendRecvNtf nh tknKey ("10", NoEntity, RNEW $ NewNtfSub tId qRing nKey')
+          RespNtf "11" NoEntity (NRSubId msgSubId) <- signSendRecvNtf nh tknKey ("11", NoEntity, SNEW $ NewNtfSub tId qMsg nKey2)
+          RespNtf "12" NoEntity (NRErr (CMD PROHIBITED)) <- signSendRecvNtf nh tknKey ("12", NoEntity, RNEW $ NewNtfSub tId qMsg nKey2)
+          RespNtf "13" NoEntity (NRSubId msgSubId') <- signSendRecvNtf nh tknKey ("13", NoEntity, SNEW $ NewNtfSub tId qMsg nKey2)
+          msgSubId' `shouldBe` msgSubId
+          waitSubActive nh tknKey ringSubId
+          (tknKey2, _, tId2) <- verifiedToken nh apns "efgh"
+          RespNtf "14" NoEntity (NRErr AUTH) <- signSendRecvNtf nh tknKey2 ("14", NoEntity, RNEW $ NewNtfSub tId2 qRing nKey)
+          RespNtf "15" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey2 ("15", tId2, TRNG $ RTOSet ringTkn)
+          RespNtf "16" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey ("16", tId, TRNG RTOGet)
+          ringTokenStatus tId `shouldReturn` (True, Nothing)
+          RespNtf "17" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("17", tId, TRNG $ RTOSet ringTkn)
+          RespNtf "18" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey2 ("18", tId2, TRNG RTOGet)
+          RespNtf "19" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey ("19", tId, TRNG RTODelete)
+          RespNtf "20" _ (NRRingTkn RTSNone) <- signSendRecvNtf nh tknKey ("20", tId, TRNG RTOGet)
+          ringTokenStatus tId `shouldReturn` (True, Nothing)
+          RespNtf "21" _ (NRErr AUTH) <- signSendRecvNtf nh tknKey2 ("21", tId, TRNG RTOGet)
+          RespNtf "22" _ NROk <- signSendRecvNtf nh tknKey ("22", ringSubId, SDEL)
+          RespNtf "23" NoEntity (NRSubId ringSubId2) <- signSendRecvNtf nh tknKey ("23", NoEntity, SNEW $ NewNtfSub tId qRing nKey)
+          ringSubId2 `shouldNotBe` ringSubId
+          pure ()
+
+testRingPush :: (ASrvTransport, AStoreType) -> Spec
+testRingPush (ATransport t, msType) =
+  it "should send one VoIP push of a fixed size for a ring, store no notice, write no log line, and leave message pushes unchanged" $ do
+    g <- C.newRandom
+    (sPub, sKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub2, nKey2) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    let ringTknStr = "0a1b2c3d4e5f60718293a4b5c6d7e8f9" :: ByteString
+        tkn = DeviceToken PPApnsTest "abcd"
+    withAPNSMockServer $ \apns ->
+      ntfTest t $ \nh ->
+        smpTest2 t msType $ \rh sh -> do
+          ((sId, rId, rKey, _), nIdRing, rcvNtfDhRing) <- createNtfQueueNKEY rh sPub nPub
+          ((sId2, rId2, rKey2, _), nIdMsg, _) <- createNtfQueueNKEY rh sPub nPub2
+          let qRing = SMPQueueNtf ringServer nIdRing
+              qMsg = SMPQueueNtf ringServer nIdMsg
+              sendAndAck sndId rcvId rcvKey corrId msg = do
+                Resp _ _ OK <- signSendRecv sh sKey (corrId, sndId, _SEND' msg)
+                Resp "" _ (MSG RcvMessage {msgId}) <- tGet1 rh
+                Resp "ack" _ OK <- signSendRecv rh rcvKey ("ack", rcvId, ACK msgId)
+                pure msgId
+          (tknKey, dhSecret, tId) <- verifiedToken nh apns "abcd"
+          RespNtf "1" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("1", tId, TRNG $ RTOSet $ RingToken ringTknStr)
+          RespNtf "2" NoEntity (NRSubId ringSubId) <- signSendRecvNtf nh tknKey ("2", NoEntity, RNEW $ NewNtfSub tId qRing nKey)
+          RespNtf "3" NoEntity (NRSubId msgSubId) <- signSendRecvNtf nh tknKey ("3", NoEntity, SNEW $ NewNtfSub tId qMsg nKey2)
+          waitSubActive nh tknKey ringSubId
+          waitSubActive nh tknKey msgSubId
+          ((ringMsgId, APNSMockRing {ringHeaders, ringBody}, alertPush), ringLog) <- withLogLines "tests/tmp/ntf-ring.log" $ do
+            ringMsgId <- sendAndAck sId rId rKey "4" "ring"
+            ring <- getMockRing apns ringTknStr
+            alertPush <- timeout 2000000 $ getMockNotification apns tkn
+            pure (ringMsgId, ring, alertPush)
+          isNothing alertPush `shouldBe` True
+          lookup "apns-push-type" ringHeaders `shouldBe` Just "voip"
+          lookup "apns-topic" ringHeaders `shouldBe` Just "com.example.ntf-test.voip"
+          lookup "apns-expiration" ringHeaders `shouldBe` Just "0"
+          lookup "apns-priority" ringHeaders `shouldBe` Just "10"
+          B.length ringBody `shouldBe` 3860
+          Just (J.Object body) <- pure $ J.decodeStrict' ringBody
+          JM.keys body `shouldMatchList` ["aps", "notificationData"]
+          JM.lookup "aps" body `shouldBe` Just (J.object [])
+          Just ringData@(J.Object ringFields) <- pure $ JM.lookup "notificationData" body
+          JM.keys ringFields `shouldMatchList` ["nonce", "ring"]
+          let Right nonce = C.cbNonce <$> ringData .-> "nonce"
+              Right box = ringData .-> "ring"
+              Right plain = C.cbDecrypt dhSecret nonce box
+              Right (PNMessageData {smpQueue, nmsgNonce, encNMsgMeta} :| notices) = parse pnMessagesP (AP.INTERNAL "error parsing PNMessageData") plain
+              Right nMsgMeta = C.cbDecrypt rcvNtfDhRing nmsgNonce encNMsgMeta
+              Right NMsgMeta {msgId} = parse smpP (AP.INTERNAL "error parsing NMsgMeta") nMsgMeta
+          length notices `shouldBe` 0
+          smpQueue `shouldBe` qRing
+          msgId `shouldBe` ringMsgId
+          lastNtfsCount Nothing `shouldReturn` 0
+          ringLogLines ringTknStr ringLog `shouldBe` []
+          (APNSMockRequest {notification, rawBody}, msgLog) <- withLogLines "tests/tmp/ntf-message.log" $ do
+            _ <- sendAndAck sId2 rId2 rKey2 "5" "message"
+            getMockNotification apns tkn
+          (isNothing <$> timeout 1000000 (getMockRing apns ringTknStr)) `shouldReturn` True
+          B.length rawBody `shouldBe` 3940
+          let APNSNotification {aps = APNSMutableContent {}, notificationData = Just msgData} = notification
+              Right msgNonce = C.cbNonce <$> msgData .-> "nonce"
+              Right msgBox = msgData .-> "message"
+              Right msgPlain = C.cbDecrypt dhSecret msgNonce msgBox
+              Right msgNotices = parse pnMessagesP (AP.INTERNAL "error parsing PNMessageData") msgPlain
+          map (\PNMessageData {smpQueue = q} -> q) (L.toList msgNotices) `shouldBe` [qMsg]
+          lastNtfsCount Nothing `shouldReturn` 1
+          lastNtfsCount (Just ringSubId) `shouldReturn` 0
+          any (\l -> "src/Simplex/Messaging/Notifications/" `B.isInfixOf` l && not ("Scheduled periodic notifications: " `B.isInfixOf` l)) msgLog `shouldBe` True
+          _ <- sendAndAck sId rId rKey "6" "ring 2"
+          APNSMockRing {ringBody = ringBody2} <- getMockRing apns ringTknStr
+          B.length ringBody2 `shouldBe` 3860
+          lastNtfsCount Nothing `shouldReturn` 1
+          pure ()
+
+testRingRefusals :: (ASrvTransport, AStoreType) -> Spec
+testRingRefusals (ATransport (t :: TProxy c 'TServer), msType) =
+  it "should clear the PushKit token APNs refuses, for the reason read back, and keep it for other errors" $ do
+    g <- C.newRandom
+    (sPub, sKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    let ringTknStr = "00112233445566778899aabbccddeeff" :: ByteString
+        ringTkn = RingToken ringTknStr
+    withAPNSMockServer $ \apns@APNSMockServer {ringResponses} ->
+      withNtfServerCfg (ringLimitsCfg noLimits $ ATransport t) $ \_ ->
+        testNtfClient $ \(nh :: THandleNTF c 'TClient) ->
+          smpTest2 t msType $ \rh sh -> do
+            ((sId, rId, rKey, _), nId, _) <- createNtfQueueNKEY rh sPub nPub
+            (tknKey, _, tId) <- verifiedToken nh apns "abcd"
+            RespNtf "1" NoEntity (NRSubId ringSubId) <- signSendRecvNtf nh tknKey ("1", NoEntity, RNEW $ NewNtfSub tId (SMPQueueNtf ringServer nId) nKey)
+            waitSubActive nh tknKey ringSubId
+            let ring corrId = do
+                  Resp _ _ OK <- signSendRecv sh sKey (corrId, sId, _SEND' "ring")
+                  Resp "" _ (MSG RcvMessage {msgId}) <- tGet1 rh
+                  Resp "ack" _ OK <- signSendRecv rh rKey ("ack", rId, ACK msgId)
+                  pure ()
+                refusedWith resp expected = do
+                  RespNtf "s" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("s", tId, TRNG $ RTOSet ringTkn)
+                  atomically $ TM.insert ringTknStr resp ringResponses
+                  ring "r"
+                  _ <- getMockRing apns ringTknStr
+                  readBack expected (30 :: Int) `shouldReturn` expected
+                readBack expected n = do
+                  RespNtf "g" _ (NRRingTkn st) <- signSendRecvNtf nh tknKey ("g", tId, TRNG RTOGet)
+                  if st == expected || n == 0 then pure st else threadDelay 100000 >> readBack expected (n - 1)
+            (_, refusalLog) <- withLogLines "tests/tmp/ntf-ring-refusals.log" $ do
+              refusedWith (APNSRespError N.badRequest400 "BadDeviceToken") (RTSInvalid RIRBadToken)
+              ringTokenStatus tId `shouldReturn` (True, Just "BAD")
+              ring "after"
+              (isNothing <$> timeout 1000000 (getMockRing apns ringTknStr)) `shouldReturn` True
+              refusedWith (APNSRespError N.badRequest400 "DeviceTokenNotForTopic") (RTSInvalid RIRTokenNotForTopic)
+              refusedWith (APNSRespError N.badRequest400 "TopicDisallowed") (RTSInvalid RIRTopicDisallowed)
+              ringTokenStatus tId `shouldReturn` (True, Just "DISALLOWED")
+              refusedWith (APNSRespError N.gone410 "ExpiredToken") (RTSInvalid RIRExpiredToken)
+              refusedWith (APNSRespError N.gone410 "Unregistered") (RTSInvalid RIRUnregistered)
+              refusedWith (APNSRespError N.gone410 "") (RTSInvalid RIRUnregistered)
+              refusedWith (APNSRespError N.forbidden403 "InvalidProviderToken") RTSActive
+              refusedWith (APNSRespError N.tooManyRequests429 "TooManyRequests") RTSActive
+              refusedWith (APNSRespError N.badRequest400 "BadExpirationDate") RTSActive
+              refusedWith APNSRespOk RTSActive
+            ringLogLines ringTknStr refusalLog `shouldBe` []
+            RespNtf "t" _ (NRTkn NTActive) <- signSendRecvNtf nh tknKey ("t", tId, TCHK)
+            lastNtfsCount Nothing `shouldReturn` 0
+            pure ()
+
+testRingLimits :: (ASrvTransport, AStoreType) -> Spec
+testRingLimits (ATransport (t :: TProxy c 'TServer), msType) =
+  it "should send no VoIP push over the limits of a ring subscription and of a token" $ do
+    g <- C.newRandom
+    (sPub, sKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub2, nKey2) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    let ringTknStr = "ffeeddccbbaa99887766554433221100" :: ByteString
+        limits = RingLimits {subRingsPerMinute = 2, subRingsPerHour = 20, tokenRingsPerMinute = 3, tokenRingsPerHour = 20}
+    withAPNSMockServer $ \apns ->
+      withNtfServerCfg (ringLimitsCfg limits $ ATransport t) $ \_ ->
+        testNtfClient $ \(nh :: THandleNTF c 'TClient) ->
+          smpTest2 t msType $ \rh sh -> do
+            ((sIdA, rIdA, rKeyA, _), nIdA, _) <- createNtfQueueNKEY rh sPub nPub
+            ((sIdB, rIdB, rKeyB, _), nIdB, _) <- createNtfQueueNKEY rh sPub nPub2
+            (tknKey, _, tId) <- verifiedToken nh apns "abcd"
+            RespNtf "1" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("1", tId, TRNG $ RTOSet $ RingToken ringTknStr)
+            RespNtf "2" NoEntity (NRSubId subA) <- signSendRecvNtf nh tknKey ("2", NoEntity, RNEW $ NewNtfSub tId (SMPQueueNtf ringServer nIdA) nKey)
+            RespNtf "3" NoEntity (NRSubId subB) <- signSendRecvNtf nh tknKey ("3", NoEntity, RNEW $ NewNtfSub tId (SMPQueueNtf ringServer nIdB) nKey2)
+            waitSubActive nh tknKey subA
+            waitSubActive nh tknKey subB
+            let ring sndId rcvId rcvKey = do
+                  Resp _ _ OK <- signSendRecv sh sKey ("r", sndId, _SEND' "ring")
+                  Resp "" _ (MSG RcvMessage {msgId}) <- tGet1 rh
+                  Resp "ack" _ OK <- signSendRecv rh rcvKey ("ack", rcvId, ACK msgId)
+                  isJust <$> timeout 1500000 (getMockRing apns ringTknStr)
+            (_, limitLog) <- withLogLines "tests/tmp/ntf-ring-limits.log" $ do
+              ring sIdA rIdA rKeyA `shouldReturn` True
+              ring sIdA rIdA rKeyA `shouldReturn` True
+              ring sIdA rIdA rKeyA `shouldReturn` False
+              ring sIdB rIdB rKeyB `shouldReturn` True
+              ring sIdB rIdB rKeyB `shouldReturn` False
+            ringLogLines ringTknStr limitLog `shouldBe` []
+            RespNtf "4" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("4", tId, TRNG RTOGet)
+            lastNtfsCount Nothing `shouldReturn` 0
+            pure ()
+
+ntfRingLimiterTests :: Spec
+ntfRingLimiterTests =
+  it "should count the rings of the last minute and of the last hour, per subscription and per token" $ do
+    let limits = RingLimits {subRingsPerMinute = 2, subRingsPerHour = 3, tokenRingsPerMinute = 3, tokenRingsPerHour = 4}
+        tkn1 = EntityId "tkn1"
+        tkn2 = EntityId "tkn2"
+        [subA, subB, subC] = map EntityId ["subA", "subB", "subC"]
+    rl <- newRingLimiter limits
+    let allow now tkn sub = atomically $ allowRing rl now tkn sub
+    allow 1000 tkn1 subA `shouldReturn` True
+    allow 1001 tkn1 subA `shouldReturn` True
+    allow 1002 tkn1 subA `shouldReturn` False
+    allow 1003 tkn1 subB `shouldReturn` True
+    allow 1004 tkn1 subB `shouldReturn` False
+    allow 1005 tkn2 subC `shouldReturn` True
+    allow 1061 tkn1 subA `shouldReturn` True
+    allow 1062 tkn1 subB `shouldReturn` False
+    allow 1121 tkn1 subA `shouldReturn` False
+    allow 4599 tkn1 subA `shouldReturn` False
+    allow 4600 tkn1 subA `shouldReturn` True

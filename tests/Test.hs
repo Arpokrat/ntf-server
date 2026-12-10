@@ -53,7 +53,7 @@ import AgentTests.SchemaDump (schemaDumpTest)
 
 #if defined(dbServerPostgres)
 import CoreTests.XFTPStoreTests (xftpStoreTests, xftpMigrationTests)
-import NtfServerTests (ntfPushSizeTests, ntfServerTests)
+import NtfServerTests (ntfPushSizeTests, ntfRingLimiterTests, ntfServerTests)
 import NtfClient (ntfTestServerDBConnectInfo, ntfTestStoreDBOpts)
 import SMPClient (testServerDBConnectInfo, testStoreDBOpts)
 import Simplex.Messaging.Notifications.Server.Store.Migrations (ntfServerMigrations)
@@ -128,6 +128,7 @@ main = do
         --   before (pure (transport @WS, ASType SQSMemory SMSJournal)) serverTests
 #if defined(dbServerPostgres)
         describe "Notifications push size" ntfPushSizeTests
+        describe "Notifications ring limits" ntfRingLimiterTests
         around_ (postgressBracket ntfTestServerDBConnectInfo) $
           describe "Ntf server schema dump" $
             postgresSchemaDumpTest

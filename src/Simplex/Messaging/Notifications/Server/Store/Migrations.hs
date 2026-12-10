@@ -18,7 +18,8 @@ ntfServerSchemaMigrations =
   [ ("20250417_initial", m20250417_initial, Nothing),
     ("20250517_service_cert", m20250517_service_cert, Just down_m20250517_service_cert),
     ("20250830_queue_ids_hash", m20250830_queue_ids_hash, Just down_m20250830_queue_ids_hash),
-    ("20251219_service_cert_per_server", m20251219_service_cert_per_server, Just down_m20251219_service_cert_per_server)
+    ("20251219_service_cert_per_server", m20251219_service_cert_per_server, Just down_m20251219_service_cert_per_server),
+    ("20261209_arpokrat_ring", m20261209_arpokrat_ring, Just down_m20261209_arpokrat_ring)
   ]
 
 -- | The list of migrations in ascending order by date
@@ -261,4 +262,30 @@ UPDATE smp_servers
 SET ntf_service_id = NULL,
     smp_notifier_count = 0,
     smp_notifier_ids_hash = DEFAULT;
+  |]
+
+m20261209_arpokrat_ring :: Text
+m20261209_arpokrat_ring =
+  [r|
+ALTER TABLE tokens
+  ADD COLUMN ring_token BYTEA,
+  ADD COLUMN ring_invalid_reason TEXT;
+
+CREATE INDEX idx_tokens_push_provider_ring_token ON tokens(push_provider, ring_token) WHERE ring_token IS NOT NULL;
+
+ALTER TABLE subscriptions ADD COLUMN ring BOOLEAN NOT NULL DEFAULT FALSE;
+  |]
+
+down_m20261209_arpokrat_ring :: Text
+down_m20261209_arpokrat_ring =
+  [r|
+DELETE FROM subscriptions WHERE ring;
+
+ALTER TABLE subscriptions DROP COLUMN ring;
+
+DROP INDEX idx_tokens_push_provider_ring_token;
+
+ALTER TABLE tokens
+  DROP COLUMN ring_token,
+  DROP COLUMN ring_invalid_reason;
   |]

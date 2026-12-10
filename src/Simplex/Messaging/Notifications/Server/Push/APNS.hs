@@ -146,6 +146,7 @@ data PushNotification
   | PNMessage (NonEmpty PNMessageData)
   | -- | PNAlert Text
     PNCheckMessages
+  | PNRing RingToken PNMessageData
   deriving (Show)
 
 data APNSNotification = APNSNotification {aps :: APNSNotificationBody, notificationData :: Maybe J.Value}
@@ -155,6 +156,7 @@ data APNSNotificationBody
   = APNSBackground {contentAvailable :: Int}
   | APNSMutableContent {mutableContent :: Int, alert :: APNSAlertBody, category :: Maybe Text}
   | APNSAlert {alert :: APNSAlertBody, badge :: Maybe Int, sound :: Maybe Text, category :: Maybe Text}
+  | APNSVoIP
   deriving (Show)
 
 type APNSNotificationData = Map Text Text
@@ -329,6 +331,9 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
       apn apnMutableContent . Just $ J.object ["nonce" .= nonce, "message" .= ntfData]
   -- PNAlert text -> Right $ apn (apnAlert $ APNSAlertText text) Nothing
   PNCheckMessages -> Right $ apn APNSBackground {contentAvailable = 1} . Just $ J.object ["checkMessages" .= True]
+  PNRing _ notice ->
+    encrypt (encodePNMessages $ notice :| []) $ \ringData ->
+      apn APNSVoIP . Just $ J.object ["nonce" .= nonce, "ring" .= ringData]
   where
     encrypt :: ByteString -> (Text -> APNSNotification) -> Either C.CryptoError APNSNotification
     encrypt ntfData f = f . safeDecodeUtf8 . U.encode <$> C.cbEncrypt tknDhSecret nonce ntfData paddedLen
@@ -340,7 +345,16 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
 
 -- apnAlert alert = APNSAlert {alert, badge = Nothing, sound = Nothing, category = Nothing}
 
-$(JQ.deriveToJSON apnsJSONOptions ''APNSNotificationBody)
+$(pure [])
+
+-- a VoIP push carries no Apple-defined key: its aps dictionary is empty
+instance ToJSON APNSNotificationBody where
+  toJSON = \case
+    APNSVoIP -> J.object []
+    b -> $(JQ.mkToJSON apnsJSONOptions ''APNSNotificationBody) b
+  toEncoding = \case
+    APNSVoIP -> JE.emptyObject_
+    b -> $(JQ.mkToEncoding apnsJSONOptions ''APNSNotificationBody) b
 
 $(JQ.deriveToJSON defaultJSON ''APNSNotification)
 
@@ -351,16 +365,21 @@ apnsRequest c tkn ntf@APNSNotification {aps} = do
   where
     path = "/3/device/" <> tkn
     headers signedJWT =
-      [ (hApnsTopic, appName $ apnsCfg (c :: APNSPushClient)),
+      [ (hApnsTopic, appName (apnsCfg (c :: APNSPushClient)) <> if isVoIP then ".voip" else ""),
         (hApnsPushType, pushType aps),
         (N.hAuthorization, "bearer " <> signedJWT)
       ]
         <> [(hApnsPriority, "5") | isBackground aps]
+        <> [h | isVoIP, h <- [(hApnsPriority, "10"), (hApnsExpiration, "0")]]
     isBackground = \case
       APNSBackground {} -> True
       _ -> False
+    isVoIP = case aps of
+      APNSVoIP -> True
+      _ -> False
     pushType = \case
       APNSBackground {} -> "background"
+      APNSVoIP -> "voip"
       _ -> "alert"
 
 data PushProviderError
@@ -370,6 +389,7 @@ data PushProviderError
   | PPTokenInvalid NTInvalidReason
   | PPRetryLater Text
   | PPPermanentError
+  | PPRingTokenInvalid RingInvalidReason
   deriving (Show, Exception)
 
 type PushProviderClient = NtfTknRec -> PushNotification -> ExceptT PushProviderError IO ()
@@ -384,15 +404,22 @@ apnsPushProviderClient c@APNSPushClient {nonceDrg, apnsCfg} tkn@NtfTknRec {token
   http2 <- liftHTTPS2 $ getApnsHTTP2Client c
   nonce <- atomically $ C.randomCbNonce nonceDrg
   apnsNtf <- liftEither $ first PPCryptoError $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) pn
-  req <- liftIO $ apnsRequest c tknStr apnsNtf
+  req <- liftIO $ apnsRequest c deviceAddress apnsNtf
   HTTP2Response {response, respBody = HTTP2Body {bodyHead}} <- liftHTTPS2 $ sendRequestDirect http2 req Nothing
   let status = H.responseStatus response
       reason' = maybe "" reason $ J.decodeStrict' bodyHead
-  if status == Just N.ok200
-    then logDebug $ "APNS response: ok" <> apnsIds response
-    else logWarn $ "APNS error: " <> T.pack (show status) <> " " <> reason' <> apnsIds response
-  result status reason'
+  case pn of
+    -- no log line is written about a ring
+    PNRing {} -> ringResult status reason'
+    _ -> do
+      if status == Just N.ok200
+        then logDebug $ "APNS response: ok" <> apnsIds response
+        else logWarn $ "APNS error: " <> T.pack (show status) <> " " <> reason' <> apnsIds response
+      result status reason'
   where
+    deviceAddress = case pn of
+      PNRing (RingToken ringTkn) _ -> ringTkn
+      _ -> tknStr
     apnsIds response = headerStr "apns-id" <> headerStr "apns-unique-id"
       where
         headerStr name =
@@ -418,4 +445,12 @@ apnsPushProviderClient c@APNSPushClient {nonceDrg, apnsCfg} tkn@NtfTknRec {token
       | status == Just N.serviceUnavailable503 = liftIO (disconnectApnsHTTP2Client c) >> throwE (PPRetryLater "503")
       -- Just tooManyRequests429 -> TooManyRequests - too many requests for the same token
       | otherwise = throwE $ PPResponseError status reason'
+    ringResult :: Maybe Status -> Text -> ExceptT PushProviderError IO ()
+    ringResult status reason'
+      | status == Just N.ok200 = pure ()
+      | status == Just N.badRequest400, Just r <- lookup reason' ringTokenRefusals = throwE $ PPRingTokenInvalid r
+      | status == Just N.gone410 = throwE $ PPRingTokenInvalid $ if reason' == "ExpiredToken" then RIRExpiredToken else RIRUnregistered
+      | status == Just N.serviceUnavailable503 = liftIO (disconnectApnsHTTP2Client c) >> throwE (PPRetryLater "503")
+      | otherwise = throwE $ PPResponseError status reason'
+    ringTokenRefusals = [("BadDeviceToken", RIRBadToken), ("DeviceTokenNotForTopic", RIRTokenNotForTopic), ("TopicDisallowed", RIRTopicDisallowed)]
     liftHTTPS2 a = ExceptT $ first PPConnection <$> a

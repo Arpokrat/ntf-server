@@ -546,19 +546,22 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
             case msgOrErr of
               Right (SMP.NMSG nmsgNonce encNMsgMeta) -> do
                 ntfTs <- liftIO getSystemTime
-                liftIO $ updatePeriodStats (activeSubs stats) ntfId
                 let newNtf = PNMessageData {smpQueue, ntfTs, nmsgNonce, encNMsgMeta}
                     srvHost = safeDecodeUtf8 $ strEncode h
                     isOwn = isOwnServer ca srv
+                    activeSub = liftIO $ updatePeriodStats (activeSubs stats) ntfId
                 liftIO (addTokenLastNtf st newNtf) >>= \case
-                  Right (tkn, lastNtfs) -> do
+                  -- a ring is counted in no statistics and stored nowhere
+                  Right (tkn, NNTRing subId ringTkn_) -> ringNotification ps tkn subId ringTkn_ newNtf
+                  Right (tkn, NNTMessage lastNtfs) -> do
+                    activeSub
                     pushNotification ps (Just srvHost) isOwn tkn $ PNMessage lastNtfs
                     liftIO $ incNtfStat_ stats ntfReceived
                     when isOwn $ liftIO $ incServerStat srvHost (ntfReceivedOwn stats)
-                  Left AUTH -> liftIO $ do
+                  Left AUTH -> activeSub >> liftIO (do
                     incNtfStat_ stats ntfReceivedAuth
-                    when isOwn $ incServerStat srvHost (ntfReceivedAuthOwn stats)
-                  Left _ -> pure ()
+                    when isOwn $ incServerStat srvHost (ntfReceivedAuthOwn stats))
+                  Left _ -> activeSub
               Right SMP.END ->
                 whenM (atomically $ activeClientSession' ca sessionId srv) $
                   void $ liftIO $ updateSrvSubStatus st smpQueue NSEnd
@@ -651,6 +654,15 @@ pushNotification s srvHost_ isOwn tkn@NtfTknRec {ntfTknId, token = token@(Device
   where
     pushWorkersPerServer = 8
 
+ringNotification :: NtfPushServer -> NtfTknRec -> NtfSubscriptionId -> Maybe RingToken -> PNMessageData -> M ()
+ringNotification ps@NtfPushServer {ringLimiter} tkn@NtfTknRec {ntfTknId, token, tknStatus} subId ringTkn_ ntf =
+  forM_ ringTkn_ $ \ringTkn ->
+    when (tknStatus == NTActive) $
+      whenM (pushProviderAllowed token) $ do
+        now <- liftIO $ systemSeconds <$> getSystemTime
+        whenM (atomically $ allowRing ringLimiter now ntfTknId subId) $
+          pushNotification ps Nothing False tkn $ PNRing ringTkn ntf
+
 pushProviderAllowed :: DeviceToken -> M Bool
 pushProviderAllowed (DeviceToken PPApnsTest _) = asks (allowTestPushProvider . config)
 pushProviderAllowed _ = pure True
@@ -677,7 +689,10 @@ getOrCreatePushWorker s@NtfPushServer {pushWorkers, pushWorkerSeq, pushQSize} ke
 runPushWorker :: NtfPushServer -> Maybe T.Text -> OwnServer -> TBQueue (NtfTknRec, PushNotification) -> M ()
 runPushWorker s srvHost_ isOwn q = forever $ do
   (tkn@NtfTknRec {ntfTknId, token = t@(DeviceToken pp _), tknStatus}, ntf) <- atomically (readTBQueue q)
-  liftIO $ logDebug $ "sending push notification to " <> T.pack (show pp)
+  let ring = case ntf of
+        PNRing {} -> True
+        _ -> False
+  unless ring $ liftIO $ logDebug $ "sending push notification to " <> T.pack (show pp)
   st <- asks store
   r <- tryAny $ case ntf of
     PNVerification _ ->
@@ -702,9 +717,10 @@ runPushWorker s srvHost_ isOwn q = forever $ do
         Right () -> do
           incNtfStatT t ntfDelivered
           when isOwn $ liftIO $ mapM_ (`incServerStat` ntfDeliveredOwn stats) srvHost_
+    PNRing ringTkn _ -> when (tknStatus == NTActive) $ liftIO $ deliverRing st pp tkn ringTkn ntf
   case r of
     Right () -> pure ()
-    Left e -> logError $ "push notification error (" <> tshow pp <> ", " <> tshow ntfTknId <> "): " <> tshow e
+    Left e -> unless ring $ logError $ "push notification error (" <> tshow pp <> ", " <> tshow ntfTknId <> "): " <> tshow e
   where
     checkActiveTkn :: NtfTknStatus -> M () -> M ()
     checkActiveTkn status action
@@ -724,6 +740,7 @@ runPushWorker s srvHost_ isOwn q = forever $ do
             void $ updateTknStatus st tkn $ NTInvalid $ Just r
             err e
           PPPermanentError -> err e
+          PPRingTokenInvalid _ -> err e
       where
         retryDeliver :: PushClientVar -> Text -> IO (Either PushProviderError ())
         retryDeliver oldVar reason = do
@@ -738,6 +755,22 @@ runPushWorker s srvHost_ isOwn q = forever $ do
                 err e
               _ -> err e
         err e = logError ("Push provider error (" <> tshow pp <> ", " <> tshow ntfTknId <> "): " <> tshow e) $> Left e
+    -- a ring is tried twice at most, as a message push, and leaves no log line; a PushKit token APNs refused is cleared
+    deliverRing :: NtfPostgresStore -> PushProvider -> NtfTknRec -> RingToken -> PushNotification -> IO ()
+    deliverRing st pp tkn@NtfTknRec {ntfTknId} ringTkn ntf' = do
+      (deliver, clientVar) <- getPushClient s pp
+      runExceptT (deliver tkn ntf') >>= \case
+        Left (PPConnection _) -> retryRing clientVar
+        Left (PPRetryLater _) -> retryRing clientVar
+        r -> refused r
+      where
+        retryRing oldVar = do
+          atomically $ removeSessVar oldVar pp (pushClients s)
+          (deliver, _) <- getPushClient s pp
+          refused =<< runExceptT (deliver tkn ntf')
+        refused = \case
+          Left (PPRingTokenInvalid reason) -> clearRingToken st ntfTknId ringTkn reason
+          _ -> pure ()
 
 pushWorkersQLength :: TMap (Maybe T.Text, PushProvider, Int) PushWorkerVar -> IO Natural
 pushWorkersQLength workers = do
@@ -832,6 +865,12 @@ verifyNtfTransmission st thAuth (tAuth, authorized, (corrId, entId, cmd)) = case
       verify (t, s_) = verifyToken t $ case s_ of
         Nothing -> NtfReqNew corrId (ANE SSubscription sub)
         Just s -> subCmd s c
+  NtfCmd SSubscription c@(RNEW sub@(NewNtfSub tknId smpQueue _)) ->
+    either err verify <$> findNtfSubscription st tknId smpQueue
+    where
+      verify (t, s_) = verifyToken t $ case s_ of
+        Nothing -> NtfReqNewRing corrId sub
+        Just s -> subCmd s c
   NtfCmd SSubscription PING -> pure $ VRVerified $ NtfReqPing corrId entId
   NtfCmd SSubscription c -> either err verify <$> getNtfSubscription st entId
     where
@@ -919,27 +958,29 @@ client NtfServerClient {rcvQ, sndQ} ns@NtfSubscriber {smpAgent = ca} ps =
             | otherwise -> do
                 logDebug "TCRN"
                 withNtfStore (\st -> updateTknCronInterval st ntfTknId int) $ \_ -> pure NROk
-      NtfReqNew corrId (ANE SSubscription newSub@(NewNtfSub _ (SMPQueueNtf srv nId) nKey)) -> do
-        logDebug "SNEW - new subscription"
-        subId <- getId
-        let sub = mkNtfSubRec subId newSub
-        resp <-
-          withNtfStore (`addNtfSubscription` sub) $ \case
-            (srvId, True) -> do
-              st <- asks store
-              liftIO $ subscribeNtfs ns st srv srvId (subId, (nId, nKey))
-              incNtfStat subCreated
-              pure $ NRSubId subId
-            (_, False) -> pure $ NRErr AUTH
-        pure (corrId, NoEntity, resp)
-      NtfReqCmd SSubscription (NtfSub NtfSubRec {ntfSubId, smpQueue = SMPQueueNtf {smpServer, notifierId}, notifierKey = registeredNKey, subStatus}) (corrId, subId, cmd) -> do
+          TRNG op -> case op of
+            RTOSet ringTkn
+              -- only a verified registration rings
+              | tknStatus /= NTActive -> pure $ NRErr $ CMD SMP.PROHIBITED
+              | otherwise -> do
+                  logDebug "TRNG - attach"
+                  withNtfStore (\st -> setRingToken st tkn ringTkn) $ \_ -> pure $ NRRingTkn RTSActive
+            RTODelete -> do
+              logDebug "TRNG - detach"
+              withNtfStore (`deleteRingToken` ntfTknId) $ \_ -> pure $ NRRingTkn RTSNone
+            RTOGet -> do
+              logDebug "TRNG - check"
+              withNtfStore (`getRingTknStatus` ntfTknId) $ pure . NRRingTkn
+      NtfReqNew corrId (ANE SSubscription newSub) -> newSubscription False corrId newSub
+      NtfReqNewRing corrId newSub -> newSubscription True corrId newSub
+      NtfReqCmd SSubscription (NtfSub NtfSubRec {ntfSubId, smpQueue = SMPQueueNtf {smpServer, notifierId}, notifierKey = registeredNKey, subStatus, ntfSubRing}) (corrId, subId, cmd) -> do
         (corrId,subId,) <$> case cmd of
           SNEW (NewNtfSub _ _ notifierKey) -> do
             logDebug "SNEW - existing subscription"
-            pure $
-              if notifierKey == registeredNKey
-                then NRSubId ntfSubId
-                else NRErr AUTH
+            pure $ existingSubscription False notifierKey
+          RNEW (NewNtfSub _ _ notifierKey) -> do
+            logDebug "RNEW - existing subscription"
+            pure $ existingSubscription True notifierKey
           SCHK -> do
             logDebug "SCHK"
             pure $ NRSub subStatus
@@ -951,7 +992,27 @@ client NtfServerClient {rcvQ, sndQ} ns@NtfSubscriber {smpAgent = ca} ps =
               incNtfStat subDeleted
               pure NROk
           PING -> pure NRPong
+        where
+          -- a queue is either a message subscription or a ring subscription, never both
+          existingSubscription ring notifierKey
+            | notifierKey /= registeredNKey = NRErr AUTH
+            | ring /= ntfSubRing = NRErr $ CMD SMP.PROHIBITED
+            | otherwise = NRSubId ntfSubId
       NtfReqPing corrId entId -> pure (corrId, entId, NRPong)
+    newSubscription :: Bool -> SMP.CorrId -> NewNtfEntity 'Subscription -> M (Transmission NtfResponse)
+    newSubscription ring corrId newSub@(NewNtfSub _ (SMPQueueNtf srv nId) nKey) = do
+      logDebug $ if ring then "RNEW - new subscription" else "SNEW - new subscription"
+      subId <- getId
+      let sub = mkNtfSubRec subId ring newSub
+      resp <-
+        withNtfStore (`addNtfSubscription` sub) $ \case
+          (srvId, True) -> do
+            st <- asks store
+            liftIO $ subscribeNtfs ns st srv srvId (subId, (nId, nKey))
+            incNtfStat subCreated
+            pure $ NRSubId subId
+          (_, False) -> pure $ NRErr AUTH
+      pure (corrId, NoEntity, resp)
     getId :: M NtfEntityId
     getId = fmap EntityId . randomBytes =<< asks (subIdBytes . config)
     getRegCode :: M NtfRegCode

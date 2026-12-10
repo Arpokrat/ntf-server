@@ -49,6 +49,11 @@ module Simplex.Messaging.Notifications.Server.Store.Postgres
     batchUpdateSrvSubErrors,
     removeServiceAndAssociations,
     addTokenLastNtf,
+    NewNtfTarget (..),
+    setRingToken,
+    deleteRingToken,
+    getRingTknStatus,
+    clearRingToken,
     getEntityCounts,
     withDB',
     withClientDB,
@@ -390,7 +395,7 @@ findNtfSubscription st tknId q =
         DB.query
           db
           [sql|
-            SELECT s.token_id, s.subscription_id, s.smp_notifier_key, s.status, s.ntf_service_assoc
+            SELECT s.token_id, s.subscription_id, s.smp_notifier_key, s.status, s.ntf_service_assoc, s.ring
             FROM subscriptions s
             JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
             WHERE p.smp_host = ? AND p.smp_port = ? AND p.smp_keyhash = ?
@@ -409,7 +414,7 @@ getNtfSubscription st subId =
           db
           [sql|
             SELECT t.token_id, t.push_provider, t.push_provider_token, t.status, t.verify_key, t.dh_priv_key, t.dh_secret, t.reg_code, t.cron_interval, t.updated_at,
-              s.subscription_id, s.smp_notifier_key, s.status, s.ntf_service_assoc,
+              s.subscription_id, s.smp_notifier_key, s.status, s.ntf_service_assoc, s.ring,
               p.smp_host, p.smp_port, p.smp_keyhash, s.smp_notifier_id
             FROM subscriptions s
             JOIN tokens t ON t.token_id = s.token_id
@@ -421,21 +426,21 @@ getNtfSubscription st subId =
     unless (allowNtfSubCommands tknStatus) $ throwE AUTH
     pure r
 
-type NtfSubRow = (NtfSubscriptionId, NtfPrivateAuthKey, NtfSubStatus, NtfAssociatedService)
+type NtfSubRow = (NtfSubscriptionId, NtfPrivateAuthKey, NtfSubStatus, NtfAssociatedService, Bool)
 
 rowToNtfTknSub :: NtfTknRow :. NtfSubRow :. SMPQueueNtfRow -> (NtfTknRec, NtfSubRec)
-rowToNtfTknSub (tknRow :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc) :. qRow)  =
+rowToNtfTknSub (tknRow :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing) :. qRow)  =
   let tkn@NtfTknRec {ntfTknId = tokenId} = rowToNtfTkn tknRow
       smpQueue = rowToSMPQueue qRow
-   in (tkn, NtfSubRec {ntfSubId, tokenId, smpQueue, notifierKey, subStatus, ntfServiceAssoc})
+   in (tkn, NtfSubRec {ntfSubId, tokenId, smpQueue, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing})
 
 rowToNtfSub :: SMPQueueNtf -> Only NtfTokenId :. NtfSubRow -> NtfSubRec
-rowToNtfSub smpQueue (Only tokenId :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc)) =
-  NtfSubRec {ntfSubId, tokenId, smpQueue, notifierKey, subStatus, ntfServiceAssoc}
+rowToNtfSub smpQueue (Only tokenId :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing)) =
+  NtfSubRec {ntfSubId, tokenId, smpQueue, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing}
 
-mkNtfSubRec :: NtfSubscriptionId -> NewNtfEntity 'Subscription -> NtfSubRec
-mkNtfSubRec ntfSubId (NewNtfSub tokenId smpQueue notifierKey) =
-  NtfSubRec {ntfSubId, tokenId, smpQueue, subStatus = NSNew, notifierKey, ntfServiceAssoc = False}
+mkNtfSubRec :: NtfSubscriptionId -> Bool -> NewNtfEntity 'Subscription -> NtfSubRec
+mkNtfSubRec ntfSubId ntfSubRing (NewNtfSub tokenId smpQueue notifierKey) =
+  NtfSubRec {ntfSubId, tokenId, smpQueue, subStatus = NSNew, notifierKey, ntfServiceAssoc = False, ntfSubRing}
 
 updateTknStatus :: NtfPostgresStore -> NtfTknRec -> NtfTknStatus -> IO (Either ErrorType ())
 updateTknStatus st tkn status =
@@ -512,13 +517,13 @@ addNtfSubscription st sub =
 insertNtfSubQuery :: Query
 insertNtfSubQuery =
   [sql|
-    INSERT INTO subscriptions (token_id, smp_server_id, smp_notifier_id, subscription_id, smp_notifier_key, status, ntf_service_assoc)
-    VALUES (?,?,?,?,?,?,?)
+    INSERT INTO subscriptions (token_id, smp_server_id, smp_notifier_id, subscription_id, smp_notifier_key, status, ntf_service_assoc, ring)
+    VALUES (?,?,?,?,?,?,?,?)
   |]
 
 ntfSubToRow :: Int64 -> NtfSubRec -> (NtfTokenId, Int64, NotifierId) :. NtfSubRow
-ntfSubToRow srvId NtfSubRec {ntfSubId, tokenId, smpQueue = SMPQueueNtf _ nId, notifierKey, subStatus, ntfServiceAssoc} =
-  (tokenId, srvId, nId) :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc)
+ntfSubToRow srvId NtfSubRec {ntfSubId, tokenId, smpQueue = SMPQueueNtf _ nId, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing} =
+  (tokenId, srvId, nId) :. (ntfSubId, notifierKey, subStatus, ntfServiceAssoc, ntfSubRing)
 
 deleteNtfSubscription :: NtfPostgresStore -> NtfSubscriptionId -> IO (Either ErrorType ())
 deleteNtfSubscription st subId =
@@ -651,16 +656,20 @@ removeServiceAndAssociations st srv = do
         |]
         (Only srvId)
 
-addTokenLastNtf :: NtfPostgresStore -> PNMessageData -> IO (Either ErrorType (NtfTknRec, NonEmpty PNMessageData))
+-- | What a notice from a relay leads to: the token's latest notices for a message push, or, for a ring subscription, the
+-- registration's PushKit token, with nothing stored.
+data NewNtfTarget = NNTMessage (NonEmpty PNMessageData) | NNTRing NtfSubscriptionId (Maybe RingToken)
+
+addTokenLastNtf :: NtfPostgresStore -> PNMessageData -> IO (Either ErrorType (NtfTknRec, NewNtfTarget))
 addTokenLastNtf st newNtf =
   withFastDB "addTokenLastNtf" st $ \db -> runExceptT $ do
-    (tkn@NtfTknRec {ntfTknId = tId, tknStatus}, sId) <-
+    (tkn@NtfTknRec {ntfTknId = tId, tknStatus}, (sId, ring, ringToken_)) <-
       ExceptT $ firstRow toTokenSubId AUTH $
         DB.query
           db
           [sql|
             SELECT t.token_id, t.push_provider, t.push_provider_token, t.status, t.verify_key, t.dh_priv_key, t.dh_secret, t.reg_code, t.cron_interval, t.updated_at,
-              s.subscription_id
+              s.subscription_id, s.ring, t.ring_token
             FROM tokens t
             JOIN subscriptions s ON s.token_id = t.token_id
             JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
@@ -668,52 +677,97 @@ addTokenLastNtf st newNtf =
             FOR UPDATE OF t, s
           |]
           (smpQueueToRow q)
-    unless (tknStatus == NTActive) $ throwE AUTH
-    lastNtfs_ <-
-      liftIO $ map toLastNtf <$>
-        DB.query
-          db
-            [sql|
-              WITH new AS (
-                INSERT INTO last_notifications(token_id, subscription_id, sent_at, nmsg_nonce, nmsg_data)
-                VALUES (?,?,?,?,?)
-                ON CONFLICT (token_id, subscription_id)
-                DO UPDATE SET
-                  sent_at = EXCLUDED.sent_at,
-                  nmsg_nonce = EXCLUDED.nmsg_nonce,
-                  nmsg_data = EXCLUDED.nmsg_data
-                RETURNING subscription_id, sent_at, nmsg_nonce, nmsg_data
-              ),
-              last AS (
-                SELECT subscription_id, sent_at, nmsg_nonce, nmsg_data
-                FROM last_notifications
-                WHERE token_id = ? AND subscription_id != (SELECT subscription_id FROM new)
-                UNION
-                SELECT subscription_id, sent_at, nmsg_nonce, nmsg_data
-                FROM new
-                ORDER BY sent_at DESC
-                LIMIT ?
-              ),
-              delete AS (
-                DELETE FROM last_notifications
-                WHERE token_id = ?
-                  AND sent_at < (SELECT min(sent_at) FROM last)
-              )
-              SELECT p.smp_host, p.smp_port, p.smp_keyhash, s.smp_notifier_id,
-                l.sent_at, l.nmsg_nonce, l.nmsg_data
-              FROM last l
-              JOIN subscriptions s ON s.subscription_id = l.subscription_id
-              JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
-              ORDER BY sent_at ASC
-            |]
-            (tId, sId, systemToUTCTime ntfTs, nmsgNonce, Binary encNMsgMeta, tId, maxNtfs, tId)
-    let lastNtfs = fromMaybe (newNtf :| []) (L.nonEmpty lastNtfs_)
-    pure (tkn, lastNtfs)
+    if ring
+      then pure (tkn, NNTRing sId ringToken_)
+      else do
+        unless (tknStatus == NTActive) $ throwE AUTH
+        lastNtfs_ <-
+          liftIO $ map toLastNtf <$>
+            DB.query
+              db
+                [sql|
+                  WITH new AS (
+                    INSERT INTO last_notifications(token_id, subscription_id, sent_at, nmsg_nonce, nmsg_data)
+                    VALUES (?,?,?,?,?)
+                    ON CONFLICT (token_id, subscription_id)
+                    DO UPDATE SET
+                      sent_at = EXCLUDED.sent_at,
+                      nmsg_nonce = EXCLUDED.nmsg_nonce,
+                      nmsg_data = EXCLUDED.nmsg_data
+                    RETURNING subscription_id, sent_at, nmsg_nonce, nmsg_data
+                  ),
+                  last AS (
+                    SELECT subscription_id, sent_at, nmsg_nonce, nmsg_data
+                    FROM last_notifications
+                    WHERE token_id = ? AND subscription_id != (SELECT subscription_id FROM new)
+                    UNION
+                    SELECT subscription_id, sent_at, nmsg_nonce, nmsg_data
+                    FROM new
+                    ORDER BY sent_at DESC
+                    LIMIT ?
+                  ),
+                  delete AS (
+                    DELETE FROM last_notifications
+                    WHERE token_id = ?
+                      AND sent_at < (SELECT min(sent_at) FROM last)
+                  )
+                  SELECT p.smp_host, p.smp_port, p.smp_keyhash, s.smp_notifier_id,
+                    l.sent_at, l.nmsg_nonce, l.nmsg_data
+                  FROM last l
+                  JOIN subscriptions s ON s.subscription_id = l.subscription_id
+                  JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
+                  ORDER BY sent_at ASC
+                |]
+                (tId, sId, systemToUTCTime ntfTs, nmsgNonce, Binary encNMsgMeta, tId, maxNtfs, tId)
+        let lastNtfs = fromMaybe (newNtf :| []) (L.nonEmpty lastNtfs_)
+        pure (tkn, NNTMessage lastNtfs)
   where
     maxNtfs = 6 :: Int
     PNMessageData {smpQueue = q, ntfTs, nmsgNonce, encNMsgMeta} = newNtf
-    toTokenSubId :: NtfTknRow :. Only NtfSubscriptionId -> (NtfTknRec, NtfSubscriptionId)
-    toTokenSubId (tknRow :. Only sId) = (rowToNtfTkn tknRow, sId)
+    toTokenSubId :: NtfTknRow :. (NtfSubscriptionId, Bool, Maybe (Binary ByteString)) -> (NtfTknRec, (NtfSubscriptionId, Bool, Maybe RingToken))
+    toTokenSubId (tknRow :. (sId, ring, ringToken_)) = (rowToNtfTkn tknRow, (sId, ring, (\(Binary t) -> RingToken t) <$> ringToken_))
+
+setRingToken :: NtfPostgresStore -> NtfTknRec -> RingToken -> IO (Either ErrorType ())
+setRingToken st NtfTknRec {ntfTknId, token = DeviceToken pp _} (RingToken ringToken) =
+  withFastDB "setRingToken" st $ \db -> runExceptT $ do
+    ExceptT $ assertUpdated <$>
+      DB.execute db "UPDATE tokens SET ring_token = ?, ring_invalid_reason = NULL WHERE token_id = ?" (Binary ringToken, ntfTknId)
+    -- a PushKit token rings one registration only, the one that attached it last
+    liftIO $ void $
+      DB.execute
+        db
+        [sql|
+          UPDATE tokens SET ring_token = NULL, ring_invalid_reason = NULL
+          WHERE push_provider = ? AND ring_token = ? AND token_id != ?
+        |]
+        (pp, Binary ringToken, ntfTknId)
+
+deleteRingToken :: NtfPostgresStore -> NtfTokenId -> IO (Either ErrorType ())
+deleteRingToken st tknId =
+  withFastDB "deleteRingToken" st $ \db ->
+    assertUpdated <$>
+      DB.execute db "UPDATE tokens SET ring_token = NULL, ring_invalid_reason = NULL WHERE token_id = ?" (Only tknId)
+
+getRingTknStatus :: NtfPostgresStore -> NtfTokenId -> IO (Either ErrorType RingTknStatus)
+getRingTknStatus st tknId =
+  withFastDB "getRingTknStatus" st $ \db ->
+    firstRow toStatus AUTH $
+      DB.query db "SELECT ring_token IS NOT NULL, ring_invalid_reason FROM tokens WHERE token_id = ?" (Only tknId)
+  where
+    toStatus :: (Bool, Maybe RingInvalidReason) -> RingTknStatus
+    toStatus = \case
+      (True, _) -> RTSActive
+      (False, Just r) -> RTSInvalid r
+      (False, Nothing) -> RTSNone
+
+-- | Clears the PushKit token APNs refused, unless the client attached another one meanwhile.
+clearRingToken :: NtfPostgresStore -> NtfTokenId -> RingToken -> RingInvalidReason -> IO ()
+clearRingToken st tknId (RingToken ringToken) reason =
+  void $ withFastDB' "clearRingToken" st $ \db ->
+    DB.execute
+      db
+      "UPDATE tokens SET ring_token = NULL, ring_invalid_reason = ? WHERE token_id = ? AND ring_token = ?"
+      (reason, tknId, Binary ringToken)
 
 toLastNtf :: SMPQueueNtfRow :. (UTCTime, C.CbNonce, Binary EncNMsgMeta) -> PNMessageData
 toLastNtf (qRow :. (ts, nonce, Binary encMeta)) =
@@ -768,6 +822,10 @@ assertUpdated 0 = Left AUTH
 assertUpdated _ = Right ()
 
 instance FromField NtfSubStatus where fromField = fromTextField_ $ either (const Nothing) Just . smpDecode . encodeUtf8
+
+instance FromField RingInvalidReason where fromField = fromTextField_ $ either (const Nothing) Just . smpDecode . encodeUtf8
+
+instance ToField RingInvalidReason where toField = toField . decodeLatin1 . smpEncode
 
 instance ToField NtfSubStatus where toField = toField . decodeLatin1 . smpEncode
 
