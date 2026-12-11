@@ -161,7 +161,7 @@ ntfServerCfg =
       ntfServerVRange = supportedServerNTFVRange,
       transportConfig = mkTransportServerConfig True (Just alpnSupportedNTFHandshakes) False,
       startOptions = defaultStartOptions,
-      ringLimits = defaultRingLimits
+      ringLimits = defaultRingLimits {resubscribedQuiet = 0}
     }
 
 ntfServerCfgVPrev :: NtfServerConfig
@@ -228,7 +228,7 @@ data APNSMockRing = APNSMockRing
     ringBody :: ByteString
   }
 
-data APNSMockResponse = APNSRespOk | APNSRespError Status Text
+data APNSMockResponse = APNSRespOk | APNSRespError Status Text | APNSRespDelay Int APNSMockResponse
 
 data APNSMockServer = APNSMockServer
   { action :: Async (),
@@ -296,14 +296,16 @@ getAPNSMockServer config@HTTP2ServerConfig {qSize} = do
             APNSRespOk -> sendResponse $ H.responseNoBody N.ok200 []
             APNSRespError status reason ->
               sendResponse . H.responseBuilder status [] . lazyByteString $ J.encode APNSErrorResponse {reason}
+            APNSRespDelay t resp -> threadDelay t >> sendApnsResponse resp
           headers = map (\(t, v) -> (CI.foldedCase $ HT.tokenKey t, v)) $ fst $ H.requestHeaders request
           newQueue m token = newTBQueue qSize >>= \q -> TM.insert token q m >> pure q
       case (lookup "apns-push-type" headers, J.decodeStrict' bodyHead) of
         (Just "voip", _) -> do
           Just token <- pure $ B.stripPrefix "/3/device/" =<< H.requestPath request
+          resp <- fromMaybe APNSRespOk <$> TM.lookupIO token ringResponses
           q <- atomically $ TM.lookup token rings >>= maybe (newQueue rings token) pure
           atomically $ writeTBQueue q APNSMockRing {ringHeaders = headers, ringBody = bodyHead}
-          sendApnsResponse . fromMaybe APNSRespOk =<< TM.lookupIO token ringResponses
+          sendApnsResponse resp
         (_, Just notification) -> do
           Just token <- pure $ B.stripPrefix "/3/device/" =<< H.requestPath request
           q <- atomically $ TM.lookup token notifications >>= maybe (newQueue notifications token) pure

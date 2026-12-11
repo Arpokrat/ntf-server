@@ -390,6 +390,7 @@ data PushProviderError
   | PPRetryLater Text
   | PPPermanentError
   | PPRingTokenInvalid RingInvalidReason
+  | PPRingUnanswered HTTP2ClientError
   deriving (Show, Exception)
 
 type PushProviderClient = NtfTknRec -> PushNotification -> ExceptT PushProviderError IO ()
@@ -405,7 +406,7 @@ apnsPushProviderClient c@APNSPushClient {nonceDrg, apnsCfg} tkn@NtfTknRec {token
   nonce <- atomically $ C.randomCbNonce nonceDrg
   apnsNtf <- liftEither $ first PPCryptoError $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) pn
   req <- liftIO $ apnsRequest c deviceAddress apnsNtf
-  HTTP2Response {response, respBody = HTTP2Body {bodyHead}} <- liftHTTPS2 $ sendRequestDirect http2 req Nothing
+  HTTP2Response {response, respBody = HTTP2Body {bodyHead}} <- ExceptT $ first sendError <$> sendRequestDirect http2 req Nothing
   let status = H.responseStatus response
       reason' = maybe "" reason $ J.decodeStrict' bodyHead
   case pn of
@@ -420,6 +421,10 @@ apnsPushProviderClient c@APNSPushClient {nonceDrg, apnsCfg} tkn@NtfTknRec {token
     deviceAddress = case pn of
       PNRing (RingToken ringTkn) _ -> ringTkn
       _ -> tknStr
+    -- the request of a ring may have been written when the connection fails: it is never sent again
+    sendError = case pn of
+      PNRing {} -> PPRingUnanswered
+      _ -> PPConnection
     apnsIds response = headerStr "apns-id" <> headerStr "apns-unique-id"
       where
         headerStr name =

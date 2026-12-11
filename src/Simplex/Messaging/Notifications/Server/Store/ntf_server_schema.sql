@@ -275,7 +275,7 @@ CREATE INDEX idx_subscriptions_token_id ON ntf_server.subscriptions USING btree 
 
 
 
-CREATE INDEX idx_tokens_push_provider_ring_token ON ntf_server.tokens USING btree (push_provider, ring_token) WHERE (ring_token IS NOT NULL);
+CREATE UNIQUE INDEX idx_tokens_push_provider_ring_token ON ntf_server.tokens USING btree (push_provider, ring_token) WHERE (ring_token IS NOT NULL);
 
 
 

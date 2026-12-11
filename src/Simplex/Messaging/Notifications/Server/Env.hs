@@ -20,10 +20,19 @@ module Simplex.Messaging.Notifications.Server.Env
     NtfRequest (..),
     NtfServerClient (..),
     RingLimits (..),
-    RingLimiter,
+    RingLimiter (..),
     defaultRingLimits,
     newRingLimiter,
     allowRing,
+    sweepRingLimiter,
+    RingQuiet (..),
+    newRingQuiet,
+    quietRelay,
+    quietRelayWindow,
+    extendRelayQuiet,
+    quietQueue,
+    ringQuieted,
+    sweepRingQuiet,
     defaultInactiveClientExpiration,
     newNtfServerEnv,
     newNtfSubscriber,
@@ -61,7 +70,7 @@ import Simplex.Messaging.Notifications.Server.Stats
 import Simplex.Messaging.Notifications.Server.Store.Postgres
 import Simplex.Messaging.Notifications.Server.Store.Types
 import Simplex.Messaging.Notifications.Transport (NTFVersion, VersionRangeNTF)
-import Simplex.Messaging.Protocol (BasicAuth, CorrId, Party (..), SMPServer, SParty (..), ServiceId, Transmission)
+import Simplex.Messaging.Protocol (BasicAuth, CorrId, NotifierId, Party (..), SMPServer, SParty (..), ServiceId, Transmission)
 import Simplex.Messaging.Server.Env.STM (StartOptions (..))
 import Simplex.Messaging.Server.Expiration
 import Simplex.Messaging.Server.QueueStore.Postgres.Config (PostgresStoreCfg (..))
@@ -110,12 +119,18 @@ data NtfServerConfig = NtfServerConfig
     ringLimits :: RingLimits
   }
 
--- | The most VoIP pushes sent for one ring subscription and for one token, in the last minute and in the last hour.
+-- | The bounds of ringing, in seconds where they are times: the most VoIP pushes for one ring subscription and for one token
+-- in the last minute and in the last hour; the age of a ring past which it is not pushed; how long ring notices are dropped
+-- after a relay's subscriptions are made again (0: never); and how often one ring is let through while APNs refuses the VoIP
+-- topic to the server's key.
 data RingLimits = RingLimits
   { subRingsPerMinute :: Int,
     subRingsPerHour :: Int,
     tokenRingsPerMinute :: Int,
-    tokenRingsPerHour :: Int
+    tokenRingsPerHour :: Int,
+    ringMaxAge :: Int64,
+    resubscribedQuiet :: Int64,
+    disallowedCheckInterval :: Int64
   }
 
 defaultRingLimits :: RingLimits
@@ -124,7 +139,10 @@ defaultRingLimits =
     { subRingsPerMinute = 3,
       subRingsPerHour = 20,
       tokenRingsPerMinute = 10,
-      tokenRingsPerHour = 60
+      tokenRingsPerHour = 60,
+      ringMaxAge = 30,
+      resubscribedQuiet = 10,
+      disallowedCheckInterval = 3600
     }
 
 -- | The times of the VoIP pushes of the last hour, per ring subscription and per token, in memory only.
@@ -137,27 +155,75 @@ data RingLimiter = RingLimiter
 newRingLimiter :: RingLimits -> IO RingLimiter
 newRingLimiter limits = RingLimiter limits <$> newTVarIO M.empty <*> newTVarIO M.empty
 
--- | Records a ring at time now (seconds) and allows it, unless the subscription or the token is over its limits.
+-- | Records a ring at time now (seconds) and allows it, unless the subscription is over its limits, or the token is over its
+-- limits and the subscription rang in the last hour.
 allowRing :: RingLimiter -> Int64 -> NtfTokenId -> NtfSubscriptionId -> STM Bool
 allowRing RingLimiter {limits = RingLimits {subRingsPerMinute, subRingsPerHour, tokenRingsPerMinute, tokenRingsPerHour}, subRings, tokenRings} now tknId subId = do
   subTimes <- recent subId subRings
   tknTimes <- recent tknId tokenRings
-  let allowed = within subRingsPerMinute subRingsPerHour subTimes && within tokenRingsPerMinute tokenRingsPerHour tknTimes
+  -- the token's limits never refuse a subscription's first ring of the hour: contacts who ring without end cannot keep
+  -- another contact from ringing the same device
+  let allowed = within subRingsPerMinute subRingsPerHour subTimes && (null subTimes || within tokenRingsPerMinute tokenRingsPerHour tknTimes)
   when allowed $ do
-    record subId subTimes subRings
-    record tknId tknTimes tokenRings
+    modifyTVar' subRings $ M.insert subId (now : subTimes)
+    modifyTVar' tokenRings $ M.insert tknId (now : tknTimes)
   pure allowed
   where
     recent :: Ord k => k -> TVar (M.Map k [Int64]) -> STM [Int64]
     recent k v = filter (> now - 3600) . fromMaybe [] . M.lookup k <$> readTVar v
     within perMinute perHour ts = length (filter (> now - 60) ts) < perMinute && length ts < perHour
-    record :: Ord k => k -> [Int64] -> TVar (M.Map k [Int64]) -> STM ()
-    record k ts v = do
-      m <- M.insert k (now : ts) <$> readTVar v
-      writeTVar v $! if M.size m > 1024 then M.mapMaybe lastHour m else m
-    lastHour ts = case filter (> now - 3600) ts of
+
+-- | Drops the ring times older than an hour, and the subscriptions and tokens left with none.
+sweepRingLimiter :: RingLimiter -> Int64 -> STM ()
+sweepRingLimiter RingLimiter {subRings, tokenRings} now = modifyTVar' subRings lastHour >> modifyTVar' tokenRings lastHour
+  where
+    lastHour :: M.Map k [Int64] -> M.Map k [Int64]
+    lastHour = M.mapMaybe $ \ts -> case filter (> now - 3600) ts of
       [] -> Nothing
       ts' -> Just ts'
+
+-- | When ring notices are dropped, because a relay hands over the notices it kept once a subscription is made again and a ring
+-- among them may be long over: per relay, until a time (seconds), or maxBound while its subscriptions are being made again;
+-- per queue, until a time after its ring subscription is made. A window of 0 drops nothing.
+data RingQuiet = RingQuiet
+  { quietWindow :: Int64,
+    relayQuiet :: TVar (M.Map SMPServer Int64),
+    queueQuiet :: TVar (M.Map (SMPServer, NotifierId) Int64)
+  }
+
+newRingQuiet :: Int64 -> IO RingQuiet
+newRingQuiet quietWindow = RingQuiet quietWindow <$> newTVarIO M.empty <*> newTVarIO M.empty
+
+-- | The relay's subscriptions are about to be made again: its ring notices are dropped until some are.
+quietRelay :: RingQuiet -> SMPServer -> STM ()
+quietRelay RingQuiet {quietWindow, relayQuiet} srv =
+  when (quietWindow > 0) $ modifyTVar' relayQuiet $ M.insert srv maxBound
+
+-- | The relay's ring notices are dropped for the window from now.
+quietRelayWindow :: RingQuiet -> Int64 -> SMPServer -> STM ()
+quietRelayWindow RingQuiet {quietWindow, relayQuiet} now srv =
+  when (quietWindow > 0) $ modifyTVar' relayQuiet $ M.insert srv (now + quietWindow)
+
+-- | Some of the relay's subscriptions were made again while its notices were being dropped: they are dropped for the window
+-- from now.
+extendRelayQuiet :: RingQuiet -> Int64 -> SMPServer -> STM ()
+extendRelayQuiet RingQuiet {quietWindow, relayQuiet} now srv =
+  modifyTVar' relayQuiet $ M.adjust (\t -> if t > now then now + quietWindow else t) srv
+
+-- | A ring subscription of the queue is being made: its notices are dropped for the window from now.
+quietQueue :: RingQuiet -> Int64 -> SMPServer -> NotifierId -> STM ()
+quietQueue RingQuiet {quietWindow, queueQuiet} now srv nId =
+  when (quietWindow > 0) $ modifyTVar' queueQuiet $ M.insert (srv, nId) (now + quietWindow)
+
+ringQuieted :: RingQuiet -> Int64 -> SMPServer -> NotifierId -> STM Bool
+ringQuieted RingQuiet {relayQuiet, queueQuiet} now srv nId = do
+  relay <- M.lookup srv <$> readTVar relayQuiet
+  queue <- M.lookup (srv, nId) <$> readTVar queueQuiet
+  pure $ any (> now) relay || any (> now) queue
+
+-- | Drops the relays and queues whose ring notices are no longer dropped.
+sweepRingQuiet :: RingQuiet -> Int64 -> STM ()
+sweepRingQuiet RingQuiet {relayQuiet, queueQuiet} now = modifyTVar' relayQuiet (M.filter (> now)) >> modifyTVar' queueQuiet (M.filter (> now))
 
 defaultInactiveClientExpiration :: ExpirationConfig
 defaultInactiveClientExpiration =
@@ -184,7 +250,7 @@ newNtfServerEnv config@NtfServerConfig {pushQSize, smpAgentCfg, apnsConfig, dbSt
   tlsServerCreds <- loadServerCredential ntfCredentials
   XV.Fingerprint fp <- loadFingerprint ntfCredentials
   let dbService = if useServiceCreds then Just $ mkDbService random store else Nothing
-  subscriber <- newNtfSubscriber smpAgentCfg dbService random
+  subscriber <- newNtfSubscriber smpAgentCfg dbService random $ resubscribedQuiet ringLimits
   pushServer <- newNtfPushServer pushQSize apnsConfig ringLimits
   serverStats <- newNtfServerStats =<< getCurrentTime
   pure NtfEnv {config, subscriber, pushServer, store, random, tlsServerCreds, serverIdentity = C.KeyHash fp, serverStats}
@@ -211,17 +277,19 @@ newNtfServerEnv config@NtfServerConfig {pushQSize, smpAgentCfg, apnsConfig, dbSt
 data NtfSubscriber = NtfSubscriber
   { smpSubscribers :: TMap SMPServer SMPSubscriberVar,
     subscriberSeq :: TVar Int,
-    smpAgent :: SMPClientAgent 'NotifierService
+    smpAgent :: SMPClientAgent 'NotifierService,
+    ringQuiet :: RingQuiet
   }
 
 type SMPSubscriberVar = SessionVar SMPSubscriber
 
-newNtfSubscriber :: SMPClientAgentConfig -> Maybe DBService -> TVar ChaChaDRG -> IO NtfSubscriber
-newNtfSubscriber smpAgentCfg dbService random = do
+newNtfSubscriber :: SMPClientAgentConfig -> Maybe DBService -> TVar ChaChaDRG -> Int64 -> IO NtfSubscriber
+newNtfSubscriber smpAgentCfg dbService random quietWindow = do
   smpSubscribers <- TM.emptyIO
   subscriberSeq <- newTVarIO 0
   smpAgent <- newSMPClientAgent SNotifierService smpAgentCfg dbService random
-  pure NtfSubscriber {smpSubscribers, subscriberSeq, smpAgent}
+  ringQuiet <- newRingQuiet quietWindow
+  pure NtfSubscriber {smpSubscribers, subscriberSeq, smpAgent, ringQuiet}
 
 data SMPSubscriber = SMPSubscriber
   { smpServer :: SMPServer,
@@ -237,7 +305,9 @@ data NtfPushServer = NtfPushServer
     pushClients :: TMap PushProvider PushClientVar,
     pushClientSeq :: TVar Int,
     apnsConfig :: APNSPushClientConfig,
-    ringLimiter :: RingLimiter
+    ringLimiter :: RingLimiter,
+    -- | the providers whose VoIP topic APNs refuses to the server's key, with the time a ring was last let through
+    ringDisallowed :: TMap PushProvider Int64
   }
 
 data PushWorker = PushWorker
@@ -257,7 +327,8 @@ newNtfPushServer pushQSize apnsConfig ringLimits = do
   pushClients <- TM.emptyIO
   pushClientSeq <- newTVarIO 0
   ringLimiter <- newRingLimiter ringLimits
-  pure NtfPushServer {pushWorkers, pushWorkerSeq, pushQSize, pushClients, pushClientSeq, apnsConfig, ringLimiter}
+  ringDisallowed <- TM.emptyIO
+  pure NtfPushServer {pushWorkers, pushWorkerSeq, pushQSize, pushClients, pushClientSeq, apnsConfig, ringLimiter, ringDisallowed}
 
 -- | Single-flight access to the per-provider push client with bounded retry.
 -- The returned PushClientVar is the handle retryDeliver passes to removeSessVar to evict

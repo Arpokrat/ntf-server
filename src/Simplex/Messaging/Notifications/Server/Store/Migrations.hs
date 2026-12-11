@@ -19,7 +19,8 @@ ntfServerSchemaMigrations =
     ("20250517_service_cert", m20250517_service_cert, Just down_m20250517_service_cert),
     ("20250830_queue_ids_hash", m20250830_queue_ids_hash, Just down_m20250830_queue_ids_hash),
     ("20251219_service_cert_per_server", m20251219_service_cert_per_server, Just down_m20251219_service_cert_per_server),
-    ("20261209_arpokrat_ring", m20261209_arpokrat_ring, Just down_m20261209_arpokrat_ring)
+    ("20261209_arpokrat_ring", m20261209_arpokrat_ring, Just down_m20261209_arpokrat_ring),
+    ("20261211_arpokrat_ring_unique", m20261211_arpokrat_ring_unique, Just down_m20261211_arpokrat_ring_unique)
   ]
 
 -- | The list of migrations in ascending order by date
@@ -288,4 +289,29 @@ DROP INDEX idx_tokens_push_provider_ring_token;
 ALTER TABLE tokens
   DROP COLUMN ring_token,
   DROP COLUMN ring_invalid_reason;
+  |]
+
+m20261211_arpokrat_ring_unique :: Text
+m20261211_arpokrat_ring_unique =
+  [r|
+UPDATE tokens SET ring_token = NULL
+WHERE (push_provider, ring_token) IN (
+  SELECT push_provider, ring_token
+  FROM tokens
+  WHERE ring_token IS NOT NULL
+  GROUP BY push_provider, ring_token
+  HAVING count(*) > 1
+);
+
+DROP INDEX idx_tokens_push_provider_ring_token;
+
+CREATE UNIQUE INDEX idx_tokens_push_provider_ring_token ON tokens(push_provider, ring_token) WHERE ring_token IS NOT NULL;
+  |]
+
+down_m20261211_arpokrat_ring_unique :: Text
+down_m20261211_arpokrat_ring_unique =
+  [r|
+DROP INDEX idx_tokens_push_provider_ring_token;
+
+CREATE INDEX idx_tokens_push_provider_ring_token ON tokens(push_provider, ring_token) WHERE ring_token IS NOT NULL;
   |]

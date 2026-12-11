@@ -48,14 +48,14 @@ import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as T
 import Data.Text.Encoding (decodeLatin1)
-import Data.Time.Clock (UTCTime (..), diffTimeToPicoseconds, getCurrentTime)
-import Data.Time.Clock.System (SystemTime (..), getSystemTime)
+import Data.Time.Clock (UTCTime (..), diffTimeToPicoseconds, diffUTCTime, getCurrentTime)
+import Data.Time.Clock.System (SystemTime (..), getSystemTime, utcToSystemTime)
 import Data.Time.Format.ISO8601 (iso8601Show)
 import GHC.IORef (atomicSwapIORef)
 import GHC.Stats (getRTSStats)
 import Network.Socket (ServiceName, Socket, socketToHandle)
 import Numeric.Natural (Natural)
-import Simplex.Messaging.Client (ProtocolClientError (..), SMPClientError, ServerTransmission (..))
+import Simplex.Messaging.Client (ProtocolClient (sessionTs), ProtocolClientError (..), SMPClientError, ServerTransmission (..))
 import Simplex.Messaging.Client.Agent
 import qualified Simplex.Messaging.Crypto as C
 import Simplex.Messaging.Encoding.String
@@ -78,7 +78,8 @@ import Simplex.Messaging.Server.Stats (PeriodStats (..), PeriodStatCounts (..), 
 import Simplex.Messaging.Session
 import Simplex.Messaging.SystemTime
 import Simplex.Messaging.TMap (TMap)
-import Simplex.Messaging.Transport (ASrvTransport, ATransport (..), THandle (..), THandleAuth (..), THandleParams (..), TProxy, Transport (..), TransportPeer (..), defaultSupportedParams)
+import qualified Simplex.Messaging.TMap as TM
+import Simplex.Messaging.Transport (ASrvTransport, ATransport (..), SessionId, THandle (..), THandleAuth (..), THandleParams (..), TProxy, Transport (..), TransportPeer (..), defaultSupportedParams)
 import Simplex.Messaging.Transport.Buffer (trimCR)
 import Simplex.Messaging.Transport.Server (AddHTTP, runTransportServer, runLocalTCPServer)
 import Simplex.Messaging.Util
@@ -121,6 +122,7 @@ ntfServer cfg@NtfServerConfig {transports, transportConfig = tCfg, startOptions}
   raceAny_
     ( ntfSubscriber s
         : periodicNtfsThread ps
+        : ringSweepThread s ps
         : map runServer transports
           <> serverStatsThread_ cfg
           <> prometheusMetricsThread_ cfg
@@ -456,23 +458,26 @@ ntfServer cfg@NtfServerConfig {transports, transportConfig = tCfg, startOptions}
                       hPutStrLn h "AUTH"
 
 resubscribe :: NtfSubscriber -> M ()
-resubscribe NtfSubscriber {smpAgent = ca} = do
+resubscribe NtfSubscriber {smpAgent = ca, ringQuiet} = do
   st <- asks store
   batchSize <- asks $ subsBatchSize . config
   liftIO $ do
     srvs <- getUsedSMPServers st
     logNote $ "Starting SMP resubscriptions for " <> tshow (length srvs) <> " servers..."
-    counts <- mapConcurrently (subscribeSrvSubs ca st batchSize) srvs
+    counts <- mapConcurrently (subscribeSrvSubs ca ringQuiet st batchSize) srvs
     logNote $ "Completed all SMP resubscriptions for " <> tshow (length srvs) <> " servers (" <> tshow (sum counts) <> " subscriptions)"
 
-subscribeSrvSubs :: SMPClientAgent 'NotifierService -> NtfPostgresStore -> Int -> (SMPServer, Int64, Maybe ServiceSub) -> IO Int
-subscribeSrvSubs ca st batchSize (srv, srvId, service_) = do
+subscribeSrvSubs :: SMPClientAgent 'NotifierService -> RingQuiet -> NtfPostgresStore -> Int -> (SMPServer, Int64, Maybe ServiceSub) -> IO Int
+subscribeSrvSubs ca ringQuiet st batchSize (srv, srvId, service_) = do
   let srvStr = safeDecodeUtf8 (strEncode $ L.head $ host srv)
   logNote $ "Starting SMP resubscriptions for " <> srvStr
+  atomically $ quietRelay ringQuiet srv
   forM_ service_ $ \serviceSub -> do
     logNote $ "Subscribing service to " <> srvStr <> " with " <> tshow (smpQueueCount serviceSub) <> " associated queues"
     subscribeServiceNtfs ca srv serviceSub
   n <- subscribeLoop 0 Nothing
+  now <- systemSeconds <$> getSystemTime
+  atomically $ quietRelayWindow ringQuiet now srv
   logNote $ "Completed SMP resubscriptions for " <> srvStr <> " (" <> tshow n <> " subscriptions)"
   pure n
   where
@@ -529,7 +534,7 @@ subscribeNtfs NtfSubscriber {smpSubscribers, subscriberSeq, smpAgent = ca} st sm
       subscribeQueuesNtfs ca smpServer' [sub]
 
 ntfSubscriber :: NtfSubscriber -> M ()
-ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}} =
+ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}, ringQuiet} =
   race_ receiveSMP receiveAgent
   where
     receiveSMP = forM_ msgQ_ $ \msgQ -> do
@@ -552,7 +557,8 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
                     activeSub = liftIO $ updatePeriodStats (activeSubs stats) ntfId
                 liftIO (addTokenLastNtf st newNtf) >>= \case
                   -- a ring is counted in no statistics and stored nowhere
-                  Right (tkn, NNTRing subId ringTkn_) -> ringNotification ps tkn subId ringTkn_ newNtf
+                  Right (tkn, NNTRing subId ringTkn_) ->
+                    unlessM (liftIO $ ringNoticeQuiet sessionId srv ntfId) $ ringNotification ps tkn subId ringTkn_ newNtf
                   Right (tkn, NNTMessage lastNtfs) -> do
                     activeSub
                     pushNotification ps (Just srvHost) isOwn tkn $ PNMessage lastNtfs
@@ -571,35 +577,59 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
               Right _ -> logError "SMP server unexpected response"
               Left e -> logError $ "SMP client error: " <> tshow e
 
+    -- A relay hands over the notices it kept once a subscription is made again, and a ring among them may be long over: ring
+    -- notices are dropped in the first seconds of the relay's session, while its subscriptions are being made again and
+    -- after a ring subscription is made. The session's own start is read here, as the agent's events can come later.
+    ringNoticeQuiet :: SessionId -> SMPServer -> NotifierId -> IO Bool
+    ringNoticeQuiet sessId srv nId = do
+      let RingQuiet {quietWindow = window} = ringQuiet
+      if window <= 0
+        then pure False
+        else do
+          now <- getCurrentTime
+          sessionQuiet <- maybe True (\(_, smp) -> diffUTCTime now (sessionTs smp) < fromIntegral window) <$> lookupSMPServerClient ca sessId
+          if sessionQuiet
+            then pure True
+            else atomically $ ringQuieted ringQuiet (systemSeconds $ utcToSystemTime now) srv nId
+
     receiveAgent = do
       st <- asks store
       batchSize <- asks $ subsBatchSize . config
       liftIO $ forever $
         atomically (readTBQueue agentQ) >>= \case
           CAConnected srv serviceId -> do
+            relaySubscribed srv
             let asService = if isJust serviceId then "as service " else ""
             logInfo $ "SMP server reconnected " <> asService <> showServer' srv
           CADisconnected srv nIds -> do
+            atomically $ quietRelay ringQuiet srv
             updated <- batchUpdateSrvSubStatus st srv Nothing nIds NSInactive
             logSubStatus srv "disconnected" (L.length nIds) updated
           CASubscribed srv serviceId nIds -> do
+            relaySubscribed srv
             updated <- batchUpdateSrvSubStatus st srv serviceId nIds NSActive
             let asService = if isJust serviceId then " as service" else ""
             logSubStatus srv ("subscribed" <> asService) (L.length nIds) updated
           CASubError srv errs -> do
+            relaySubscribed srv
             forM_ (L.nonEmpty $ mapMaybe (\(nId, err) -> (nId,) <$> queueSubErrorStatus err) $ L.toList errs) $ \subStatuses -> do
               updated <- batchUpdateSrvSubErrors st srv subStatuses
               logSubErrors srv subStatuses updated
               -- TODO [certs rcv] resubscribe queues with statuses NSErr and NSService
-          CAServiceDisconnected srv serviceSub ->
+          CAServiceDisconnected srv serviceSub -> do
+            atomically $ quietRelay ringQuiet srv
             logNote $ "SMP server service disconnected " <> showService srv serviceSub
-          CAServiceSubscribed srv serviceSub@(ServiceSub _ n idsHash) (ServiceSub _ n' idsHash')
-            | n /= n' -> logWarn $ msg <> ", confirmed subs: " <> tshow n'
-            | idsHash /= idsHash' -> logWarn $ msg <> ", different IDs hash"
-            | otherwise -> logNote msg
+          CAServiceSubscribed srv serviceSub@(ServiceSub _ n idsHash) (ServiceSub _ n' idsHash') -> do
+            relaySubscribed srv
+            logServiceSubscribed
             where
+              logServiceSubscribed
+                | n /= n' = logWarn $ msg <> ", confirmed subs: " <> tshow n'
+                | idsHash /= idsHash' = logWarn $ msg <> ", different IDs hash"
+                | otherwise = logNote msg
               msg = "SMP server service subscribed " <> showService srv serviceSub
-          CAServiceSubError srv serviceSub e ->
+          CAServiceSubError srv serviceSub e -> do
+            relaySubscribed srv
             -- Errors that require re-subscribing queues directly are reported as CAServiceUnavailable.
             -- See smpSubscribeService in Simplex.Messaging.Client.Agent
             logError $ "SMP server service subscription error " <> showService srv serviceSub <> ": " <> tshow e
@@ -608,10 +638,13 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
             removeServiceAndAssociations st srv >>= \case
               Right (srvId, updated) -> do
                 logSubStatus srv "removed service association" updated updated
-                void $ subscribeSrvSubs ca st batchSize (srv, srvId, Nothing)
+                void $ subscribeSrvSubs ca ringQuiet st batchSize (srv, srvId, Nothing)
               Left e -> logError $ "SMP server update and resubscription error " <> tshow e
       where
         showService srv (ServiceSub serviceId n _) = showServer' srv  <> ", service ID " <> decodeLatin1 (strEncode serviceId) <> ", " <> tshow n <> " subs"
+        relaySubscribed srv = do
+          now <- systemSeconds <$> getSystemTime
+          atomically $ extendRelayQuiet ringQuiet now srv
 
     logSubErrors :: SMPServer -> NonEmpty (SMP.NotifierId, NtfSubStatus) -> Int -> IO ()
     logSubErrors srv subs updated = forM_ (L.group $ L.sort $ L.map snd subs) $ \ss -> do
@@ -655,13 +688,25 @@ pushNotification s srvHost_ isOwn tkn@NtfTknRec {ntfTknId, token = token@(Device
     pushWorkersPerServer = 8
 
 ringNotification :: NtfPushServer -> NtfTknRec -> NtfSubscriptionId -> Maybe RingToken -> PNMessageData -> M ()
-ringNotification ps@NtfPushServer {ringLimiter} tkn@NtfTknRec {ntfTknId, token, tknStatus} subId ringTkn_ ntf =
+ringNotification ps@NtfPushServer {ringLimiter, ringDisallowed} tkn@NtfTknRec {ntfTknId, token = token@(DeviceToken pp _), tknStatus} subId ringTkn_ ntf =
   forM_ ringTkn_ $ \ringTkn ->
     when (tknStatus == NTActive) $
       whenM (pushProviderAllowed token) $ do
         now <- liftIO $ systemSeconds <$> getSystemTime
-        whenM (atomically $ allowRing ringLimiter now ntfTknId subId) $
+        whenM (atomically $ allowed now) $
           pushNotification ps Nothing False tkn $ PNRing ringTkn ntf
+  where
+    RingLimiter {limits = RingLimits {disallowedCheckInterval}} = ringLimiter
+    -- while APNs refuses the VoIP topic to the server's key, one ring an interval is let through, to learn when it no longer does
+    allowed now =
+      TM.lookup pp ringDisallowed >>= \case
+        Nothing -> allowRing ringLimiter now ntfTknId subId
+        Just lastTry
+          | now - lastTry < disallowedCheckInterval -> pure False
+          | otherwise -> do
+              ok <- allowRing ringLimiter now ntfTknId subId
+              when ok $ TM.insert pp now ringDisallowed
+              pure ok
 
 pushProviderAllowed :: DeviceToken -> M Bool
 pushProviderAllowed (DeviceToken PPApnsTest _) = asks (allowTestPushProvider . config)
@@ -717,7 +762,7 @@ runPushWorker s srvHost_ isOwn q = forever $ do
         Right () -> do
           incNtfStatT t ntfDelivered
           when isOwn $ liftIO $ mapM_ (`incServerStat` ntfDeliveredOwn stats) srvHost_
-    PNRing ringTkn _ -> when (tknStatus == NTActive) $ liftIO $ deliverRing st pp tkn ringTkn ntf
+    PNRing ringTkn notice -> when (tknStatus == NTActive) $ liftIO $ deliverRing st pp tkn ringTkn notice ntf
   case r of
     Right () -> pure ()
     Left e -> unless ring $ logError $ "push notification error (" <> tshow pp <> ", " <> tshow ntfTknId <> "): " <> tshow e
@@ -741,6 +786,7 @@ runPushWorker s srvHost_ isOwn q = forever $ do
             err e
           PPPermanentError -> err e
           PPRingTokenInvalid _ -> err e
+          PPRingUnanswered _ -> err e
       where
         retryDeliver :: PushClientVar -> Text -> IO (Either PushProviderError ())
         retryDeliver oldVar reason = do
@@ -755,22 +801,31 @@ runPushWorker s srvHost_ isOwn q = forever $ do
                 err e
               _ -> err e
         err e = logError ("Push provider error (" <> tshow pp <> ", " <> tshow ntfTknId <> "): " <> tshow e) $> Left e
-    -- a ring is tried twice at most, as a message push, and leaves no log line; a PushKit token APNs refused is cleared
-    deliverRing :: NtfPostgresStore -> PushProvider -> NtfTknRec -> RingToken -> PushNotification -> IO ()
-    deliverRing st pp tkn@NtfTknRec {ntfTknId} ringTkn ntf' = do
+    -- A ring leaves no log line and never rings late: it is dropped once older than the limit, and tried again only when no
+    -- request was written, as the connection could not be made. A PushKit token APNs refused is cleared; a refused VoIP topic
+    -- is the server's key, not the device's: no token is cleared, the provider is held until APNs accepts a ring.
+    deliverRing :: NtfPostgresStore -> PushProvider -> NtfTknRec -> RingToken -> PNMessageData -> PushNotification -> IO ()
+    deliverRing st pp tkn@NtfTknRec {ntfTknId} ringTkn PNMessageData {ntfTs} ntf' = whenFresh $ do
       (deliver, clientVar) <- getPushClient s pp
       runExceptT (deliver tkn ntf') >>= \case
-        Left (PPConnection _) -> retryRing clientVar
-        Left (PPRetryLater _) -> retryRing clientVar
-        r -> refused r
+        Left (PPConnection _) -> do
+          atomically $ removeSessVar clientVar pp (pushClients s)
+          whenFresh $ do
+            (deliver', _) <- getPushClient s pp
+            answered =<< runExceptT (deliver' tkn ntf')
+        r -> answered r
       where
-        retryRing oldVar = do
-          atomically $ removeSessVar oldVar pp (pushClients s)
-          (deliver, _) <- getPushClient s pp
-          refused =<< runExceptT (deliver tkn ntf')
-        refused = \case
+        NtfPushServer {ringLimiter = RingLimiter {limits = RingLimits {ringMaxAge}}, ringDisallowed} = s
+        whenFresh action = do
+          now <- getSystemTime
+          when (systemSeconds now - systemSeconds ntfTs <= ringMaxAge) action
+        answered = \case
+          Right () -> atomically $ TM.delete pp ringDisallowed
+          Left (PPRingTokenInvalid RIRTopicDisallowed) -> do
+            now <- systemSeconds <$> getSystemTime
+            atomically $ TM.insert pp now ringDisallowed
           Left (PPRingTokenInvalid reason) -> clearRingToken st ntfTknId ringTkn reason
-          _ -> pure ()
+          Left _ -> pure ()
 
 pushWorkersQLength :: TMap (Maybe T.Text, PushProvider, Int) PushWorkerVar -> IO Natural
 pushWorkersQLength workers = do
@@ -781,6 +836,13 @@ pushWorkersQLength workers = do
       atomically (tryReadTMVar $ sessionVar v) >>= \case
         Just PushWorker {workerQ} -> (acc +) <$> atomically (lengthTBQueue workerQ)
         Nothing -> pure acc
+
+-- | Every minute, forgets the ring times older than an hour and the relays and queues whose ring notices are no longer dropped.
+ringSweepThread :: NtfSubscriber -> NtfPushServer -> M ()
+ringSweepThread NtfSubscriber {ringQuiet} NtfPushServer {ringLimiter} = liftIO $ forever $ do
+  threadDelay 60000000
+  now <- systemSeconds <$> getSystemTime
+  atomically $ sweepRingLimiter ringLimiter now >> sweepRingQuiet ringQuiet now
 
 periodicNtfsThread :: NtfPushServer -> M ()
 periodicNtfsThread s = do
@@ -964,13 +1026,13 @@ client NtfServerClient {rcvQ, sndQ} ns@NtfSubscriber {smpAgent = ca} ps =
               | tknStatus /= NTActive -> pure $ NRErr $ CMD SMP.PROHIBITED
               | otherwise -> do
                   logDebug "TRNG - attach"
-                  withNtfStore (\st -> setRingToken st tkn ringTkn) $ \_ -> pure $ NRRingTkn RTSActive
+                  withNtfStore (\st -> setRingToken st tkn ringTkn) $ \_ -> NRRingTkn <$> ringReadBack token RTSActive
             RTODelete -> do
               logDebug "TRNG - detach"
               withNtfStore (`deleteRingToken` ntfTknId) $ \_ -> pure $ NRRingTkn RTSNone
             RTOGet -> do
               logDebug "TRNG - check"
-              withNtfStore (`getRingTknStatus` ntfTknId) $ pure . NRRingTkn
+              withNtfStore (`getRingTknStatus` ntfTknId) $ fmap NRRingTkn . ringReadBack token
       NtfReqNew corrId (ANE SSubscription newSub) -> newSubscription False corrId newSub
       NtfReqNewRing corrId newSub -> newSubscription True corrId newSub
       NtfReqCmd SSubscription (NtfSub NtfSubRec {ntfSubId, smpQueue = SMPQueueNtf {smpServer, notifierId}, notifierKey = registeredNKey, subStatus, ntfSubRing}) (corrId, subId, cmd) -> do
@@ -1002,6 +1064,9 @@ client NtfServerClient {rcvQ, sndQ} ns@NtfSubscriber {smpAgent = ca} ps =
     newSubscription :: Bool -> SMP.CorrId -> NewNtfEntity 'Subscription -> M (Transmission NtfResponse)
     newSubscription ring corrId newSub@(NewNtfSub _ (SMPQueueNtf srv nId) nKey) = do
       logDebug $ if ring then "RNEW - new subscription" else "SNEW - new subscription"
+      when ring $ liftIO $ do
+        now <- systemSeconds <$> getSystemTime
+        atomically $ quietQueue (ringQuiet ns) now srv nId
       subId <- getId
       let sub = mkNtfSubRec subId ring newSub
       resp <-
@@ -1013,6 +1078,11 @@ client NtfServerClient {rcvQ, sndQ} ns@NtfSubscriber {smpAgent = ca} ps =
             pure $ NRSubId subId
           (_, False) -> pure $ NRErr AUTH
       pure (corrId, NoEntity, resp)
+    -- a PushKit token attached while APNs refuses the VoIP topic to the server's key reads as that refusal
+    ringReadBack :: DeviceToken -> RingTknStatus -> M RingTknStatus
+    ringReadBack (DeviceToken pp _) status = do
+      disallowed <- liftIO $ TM.memberIO pp $ ringDisallowed ps
+      pure $ if disallowed && status == RTSActive then RTSInvalid RIRTopicDisallowed else status
     getId :: M NtfEntityId
     getId = fmap EntityId . randomBytes =<< asks (subIdBytes . config)
     getRegCode :: M NtfRegCode

@@ -663,23 +663,12 @@ data NewNtfTarget = NNTMessage (NonEmpty PNMessageData) | NNTRing NtfSubscriptio
 addTokenLastNtf :: NtfPostgresStore -> PNMessageData -> IO (Either ErrorType (NtfTknRec, NewNtfTarget))
 addTokenLastNtf st newNtf =
   withFastDB "addTokenLastNtf" st $ \db -> runExceptT $ do
-    (tkn@NtfTknRec {ntfTknId = tId, tknStatus}, (sId, ring, ringToken_)) <-
-      ExceptT $ firstRow toTokenSubId AUTH $
-        DB.query
-          db
-          [sql|
-            SELECT t.token_id, t.push_provider, t.push_provider_token, t.status, t.verify_key, t.dh_priv_key, t.dh_secret, t.reg_code, t.cron_interval, t.updated_at,
-              s.subscription_id, s.ring, t.ring_token
-            FROM tokens t
-            JOIN subscriptions s ON s.token_id = t.token_id
-            JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
-            WHERE p.smp_host = ? AND p.smp_port = ? AND p.smp_keyhash = ? AND s.smp_notifier_id = ?
-            FOR UPDATE OF t, s
-          |]
-          (smpQueueToRow q)
+    -- a ring takes no lock and writes nothing, so that it leaves no record in the database's write-ahead log
+    (tkn', (sId', ring, ringToken_)) <- tokenSub db ""
     if ring
-      then pure (tkn, NNTRing sId ringToken_)
+      then pure (tkn', NNTRing sId' ringToken_)
       else do
+        (tkn@NtfTknRec {ntfTknId = tId, tknStatus}, (sId, _, _)) <- tokenSub db " FOR UPDATE OF t, s"
         unless (tknStatus == NTActive) $ throwE AUTH
         lastNtfs_ <-
           liftIO $ map toLastNtf <$>
@@ -722,6 +711,22 @@ addTokenLastNtf st newNtf =
         let lastNtfs = fromMaybe (newNtf :| []) (L.nonEmpty lastNtfs_)
         pure (tkn, NNTMessage lastNtfs)
   where
+    tokenSub :: DB.Connection -> Query -> ExceptT ErrorType IO (NtfTknRec, (NtfSubscriptionId, Bool, Maybe RingToken))
+    tokenSub db locking =
+      ExceptT $ firstRow toTokenSubId AUTH $
+        DB.query
+          db
+          ( [sql|
+              SELECT t.token_id, t.push_provider, t.push_provider_token, t.status, t.verify_key, t.dh_priv_key, t.dh_secret, t.reg_code, t.cron_interval, t.updated_at,
+                s.subscription_id, s.ring, t.ring_token
+              FROM tokens t
+              JOIN subscriptions s ON s.token_id = t.token_id
+              JOIN smp_servers p ON p.smp_server_id = s.smp_server_id
+              WHERE p.smp_host = ? AND p.smp_port = ? AND p.smp_keyhash = ? AND s.smp_notifier_id = ?
+            |]
+              <> locking
+          )
+          (smpQueueToRow q)
     maxNtfs = 6 :: Int
     PNMessageData {smpQueue = q, ntfTs, nmsgNonce, encNMsgMeta} = newNtf
     toTokenSubId :: NtfTknRow :. (NtfSubscriptionId, Bool, Maybe (Binary ByteString)) -> (NtfTknRec, (NtfSubscriptionId, Bool, Maybe RingToken))
@@ -730,9 +735,9 @@ addTokenLastNtf st newNtf =
 setRingToken :: NtfPostgresStore -> NtfTknRec -> RingToken -> IO (Either ErrorType ())
 setRingToken st NtfTknRec {ntfTknId, token = DeviceToken pp _} (RingToken ringToken) =
   withFastDB "setRingToken" st $ \db -> runExceptT $ do
-    ExceptT $ assertUpdated <$>
-      DB.execute db "UPDATE tokens SET ring_token = ?, ring_invalid_reason = NULL WHERE token_id = ?" (Binary ringToken, ntfTknId)
-    -- a PushKit token rings one registration only, the one that attached it last
+    void $ ExceptT $ firstRow (fromOnly :: Only Int -> Int) AUTH $
+      DB.query db "SELECT 1 :: INT FROM tokens WHERE token_id = ? FOR UPDATE" (Only ntfTknId)
+    -- a PushKit token rings one registration only, the one that attached it last; the index allows it once per provider
     liftIO $ void $
       DB.execute
         db
@@ -741,6 +746,8 @@ setRingToken st NtfTknRec {ntfTknId, token = DeviceToken pp _} (RingToken ringTo
           WHERE push_provider = ? AND ring_token = ? AND token_id != ?
         |]
         (pp, Binary ringToken, ntfTknId)
+    ExceptT $ assertUpdated <$>
+      DB.execute db "UPDATE tokens SET ring_token = ?, ring_invalid_reason = NULL WHERE token_id = ?" (Binary ringToken, ntfTknId)
 
 deleteRingToken :: NtfPostgresStore -> NtfTokenId -> IO (Either ErrorType ())
 deleteRingToken st tknId =
@@ -763,7 +770,8 @@ getRingTknStatus st tknId =
 -- | Clears the PushKit token APNs refused, unless the client attached another one meanwhile.
 clearRingToken :: NtfPostgresStore -> NtfTokenId -> RingToken -> RingInvalidReason -> IO ()
 clearRingToken st tknId (RingToken ringToken) reason =
-  void $ withFastDB' "clearRingToken" st $ \db ->
+  -- the message path's label: a failing database names no ring in the log
+  void $ withFastDB' "updateTknStatus" st $ \db ->
     DB.execute
       db
       "UPDATE tokens SET ring_token = NULL, ring_invalid_reason = ? WHERE token_id = ? AND ring_token = ?"
@@ -808,14 +816,20 @@ withDB_ op st priority action =
     logErr :: E.SomeException -> IO (Either ErrorType a)
     logErr e = logError ("STORE: " <> err) $> Left (STORE err)
       where
-        err = op <> ", withDB, " <> tshow e
+        err = op <> ", withDB, " <> storeErrorText e
 
 withClientDB :: Text -> NtfPostgresStore -> (DB.Connection -> IO a) -> IO (Either SMPClientError a)
 withClientDB op st action =
   E.uninterruptibleMask_ $ E.try (withTransaction (dbStore st) action) >>= bimapM logErr pure
   where
     logErr :: E.SomeException -> IO SMPClientError
-    logErr e = logError ("STORE: " <> op <> ", withDB, " <> tshow e) $> PCEIOError (E.displayException e)
+    logErr e = logError ("STORE: " <> op <> ", withDB, " <> storeErrorText e) $> PCEIOError (E.displayException e)
+
+-- | A database error without its detail, which names the key values of a violated constraint (a queue's notifier ID, a token).
+storeErrorText :: E.SomeException -> Text
+storeErrorText e = case E.fromException e of
+  Just (sqlErr :: DB.SqlError) -> tshow sqlErr {DB.sqlErrorDetail = ""}
+  Nothing -> tshow e
 
 assertUpdated :: Int64 -> Either ErrorType ()
 assertUpdated 0 = Left AUTH
