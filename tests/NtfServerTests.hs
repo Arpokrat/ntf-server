@@ -17,7 +17,7 @@ module NtfServerTests where
 import Control.Concurrent (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay)
 import qualified Control.Exception as E
 import Control.Logger.Simple (LogConfig (..), LogLevel (..), setLogLevel, withGlobalLogging)
-import Control.Monad (forM, forM_, forever, unless, void)
+import Control.Monad (forM, forM_, forever, replicateM, unless, void, when)
 import qualified Data.Aeson as J
 import qualified Data.Aeson.Types as JT
 import Data.Bifunctor (first)
@@ -36,6 +36,7 @@ import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import Data.Maybe (isJust, isNothing)
 import Data.Text.Encoding (encodeUtf8)
+import Data.Time.Clock (addUTCTime, diffUTCTime, getCurrentTime)
 import Data.Time.Clock.System (SystemTime (..))
 import qualified Data.X509 as X
 import qualified Data.X509.CertificateStore as XS
@@ -61,7 +62,7 @@ import Simplex.Messaging.Encoding
 import Simplex.Messaging.Encoding.String (StrEncoding (..))
 import Simplex.Messaging.Notifications.Protocol
 import Simplex.Messaging.Notifications.Server (runNtfServerBlocking)
-import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..), RingLimiter (..), RingLimits (..), allowRing, defaultRingLimits, extendRelayQuiet, newRingLimiter, newRingQuiet, quietQueue, quietRelay, quietRelayWindow, ringQuieted, sweepRingLimiter, sweepRingQuiet)
+import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..), RingLimiter (..), RingLimits (..), RingQuiet (..), allowRing, defaultRingLimits, extendRelayQuiet, newRingLimiter, newRingQuiet, quietQueue, quietRelay, quietRelayWindow, quietSubscribedQueues, ringQuieted, sweepRingLimiter, sweepRingQuiet)
 import Simplex.Messaging.Notifications.Server.Push.APNS
 import Simplex.Messaging.Notifications.Server.Store.Postgres (addNtfSubscription, closeNtfDbStore, mkNtfSubRec, newNtfDbStore)
 import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
@@ -113,6 +114,8 @@ ntfServerTests ps@(t, _) = do
     testRingNotLate ps
     testRingKeptNoticesDropped ps
     testRingNewSubscriptionQuiet ps
+    testRingRelayWindowNotKept ps False
+    testRingRelayWindowNotKept ps True
     testRingTopicDisallowed ps
     testRingStoreLogLines
 
@@ -1271,6 +1274,53 @@ ntfRingLimiterTests = do
     off <- newRingQuiet 0
     atomically $ quietRelay off relayA >> quietQueue off 100 relayA nId
     atomically (ringQuieted off 100 relayA nId) `shouldReturn` False
+  it "should end a relay's window after its reconnection whatever other queues are subscribed, and drop each subscribed queue's notices for the window after its own answer" $ do
+    q@RingQuiet {queueQuiet} <- newRingQuiet 10
+    let relayA = SMPServer SMP.testHost "5001" SMP.testKeyHash
+        relayB = SMPServer SMP.testHost "5002" SMP.testKeyHash
+        ringId = EntityId "ring"
+        other1 = EntityId "other1"
+        other2 = EntityId "other2"
+        other3 = EntityId "other3"
+        rnewId = EntityId "rnew"
+        quieted now srv nId = atomically $ ringQuieted q now srv nId
+        subscribed now srv nIds = atomically $ quietSubscribedQueues q now srv nIds
+        stored = M.keys <$> readTVarIO queueQuiet
+    atomically $ quietRelay q relayA
+    subscribed 99 relayA (other1 :| [])
+    stored `shouldReturn` []
+    atomically $ extendRelayQuiet q 100 relayA
+    subscribed 100 relayA (ringId :| [])
+    stored `shouldReturn` []
+    subscribed 102 relayA (other1 :| [])
+    subscribed 107 relayA (other2 :| [])
+    subscribed 109 relayA (other3 :| [])
+    quieted 109 relayA ringId `shouldReturn` True
+    quieted 110 relayA ringId `shouldReturn` False
+    quieted 115 relayA ringId `shouldReturn` False
+    quieted 111 relayA other1 `shouldReturn` True
+    quieted 112 relayA other1 `shouldReturn` False
+    quieted 118 relayA other3 `shouldReturn` True
+    quieted 118 relayB other3 `shouldReturn` False
+    subscribed 120 relayA (ringId :| [other1])
+    quieted 129 relayA ringId `shouldReturn` True
+    quieted 130 relayA ringId `shouldReturn` False
+    quieted 129 relayA other2 `shouldReturn` False
+    atomically $ quietQueue q 200 relayA rnewId
+    subscribed 195 relayA (rnewId :| [])
+    quieted 209 relayA rnewId `shouldReturn` True
+    quieted 210 relayA rnewId `shouldReturn` False
+    atomically $ sweepRingQuiet q 300
+    stored `shouldReturn` []
+    atomically $ quietRelay q relayB
+    subscribed 300 relayB (ringId :| [])
+    stored `shouldReturn` []
+    atomically $ quietRelayWindow q 301 relayB
+    quieted 310 relayB ringId `shouldReturn` True
+    quieted 311 relayB ringId `shouldReturn` False
+    off@RingQuiet {queueQuiet = offQueues} <- newRingQuiet 0
+    atomically $ quietSubscribedQueues off 100 relayA (ringId :| [])
+    M.null <$> readTVarIO offQueues `shouldReturn` True
 
 withPostgresNtfDb :: (PSQL.Connection -> IO a) -> IO a
 withPostgresNtfDb = E.bracket (PSQL.connect ntfTestServerDBConnectInfo {PSQL.connectUser = "postgres"}) PSQL.close
@@ -1475,6 +1525,60 @@ testRingNewSubscriptionQuiet (ATransport (t :: TProxy c 'TServer), msType) =
             ring "4"
             (isJust <$> timeout 3000000 (getMockRing apns ringTknStr)) `shouldReturn` True
             pure ()
+
+testRingRelayWindowNotKept :: (ASrvTransport, AStoreType) -> Bool -> Spec
+testRingRelayWindowNotKept (ATransport (t :: TProxy c 'TServer), msType) asService =
+  it ("should end a relay's quiet window after its reconnection while other queues are being subscribed, and push a ring after it" <> kind) $ do
+    g <- C.newRandom
+    (sPub, sKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    (nPubMsg, nKeyMsg) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+    otherKeys <- replicateM 6 $ atomically $ C.generateAuthKeyPair C.SEd25519 g
+    let ringTknStr = "5e6f708192a3b4c5d6e7f8091a2b3c4d" :: ByteString
+        tkn = DeviceToken PPApnsTest "abcd"
+        quietCfg = (ringLimitsCfg noLimits {resubscribedQuiet = 3} $ ATransport t) {useServiceCreds = asService}
+    withAPNSMockServer $ \apns ->
+      withNtfServerCfg quietCfg $ \_ ->
+        testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+          (tknKey, _, tId) <- verifiedToken nh apns "abcd"
+          RespNtf "1" _ (NRRingTkn RTSActive) <- signSendRecvNtf nh tknKey ("1", tId, TRNG $ RTOSet $ RingToken ringTknStr)
+          (sIdRing, sIdMsg, otherQueues) <- withSmpServerOn (ATransport t, msType) testPort $
+            testSMPClient $ \(rh :: THandleSMP c 'TClient) -> testSMPClient $ \(sh :: THandleSMP c 'TClient) -> do
+              ((sIdRing, rIdRing, rKeyRing, _), nIdRing, _) <- createNtfQueueNKEY rh sPub nPub
+              ((sIdMsg, _, _, _), nIdMsg, _) <- createNtfQueueNKEY rh sPub nPubMsg
+              otherQueues <- forM otherKeys $ \(pub, key) -> (\(_, nId, _) -> (nId, key)) <$> createNtfQueueNKEY rh sPub pub
+              RespNtf "2" NoEntity (NRSubId ringSubId) <- signSendRecvNtf nh tknKey ("2", NoEntity, RNEW $ NewNtfSub tId (SMPQueueNtf ringServer nIdRing) nKey)
+              RespNtf "3" NoEntity (NRSubId msgSubId) <- signSendRecvNtf nh tknKey ("3", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf ringServer nIdMsg) nKeyMsg)
+              waitSubActive nh tknKey ringSubId
+              waitSubActive nh tknKey msgSubId
+              threadDelay 3500000
+              Resp _ _ OK <- signSendRecv sh sKey ("4", sIdRing, _SEND' "ring")
+              Resp "" _ (MSG RcvMessage {msgId}) <- tGet1 rh
+              Resp "ack" _ OK <- signSendRecv rh rKeyRing ("ack", rIdRing, ACK msgId)
+              (isJust <$> timeout 3000000 (getMockRing apns ringTknStr)) `shouldReturn` True
+              pure (sIdRing, sIdMsg, otherQueues)
+          withSmpServerOn (ATransport t, msType) testPort $
+            testSMPClient $ \(sh :: THandleSMP c 'TClient) -> do
+              Resp _ _ OK <- signSendRecv sh sKey ("5", sIdMsg, _SEND' "after the restart")
+              (isJust <$> timeout 10000000 (getMockNotification apns tkn)) `shouldReturn` True
+              resubscribed <- getCurrentTime
+              let at s = do
+                    d <- diffUTCTime (addUTCTime s resubscribed) <$> getCurrentTime
+                    when (d > 0) $ threadDelay $ round (d * 1000000)
+                  ring corrId = do
+                    Resp _ _ OK <- signSendRecv sh sKey (corrId, sIdRing, _SEND' "ring")
+                    pure ()
+              ring "6"
+              forM_ (zip [0 :: Int ..] otherQueues) $ \(i, (nId, key)) -> do
+                at $ 0.4 + 0.8 * fromIntegral i
+                RespNtf _ NoEntity (NRSubId _) <- signSendRecvNtf nh tknKey (B.pack $ "o" <> show i, NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf ringServer nId) key)
+                pure ()
+              (isNothing <$> timeout 100000 (getMockRing apns ringTknStr)) `shouldReturn` True
+              at 4.6
+              ring "7"
+              (isJust <$> timeout 3000000 (getMockRing apns ringTknStr)) `shouldReturn` True
+  where
+    kind = if asService then " (service subscription)" else " (queue subscriptions)"
 
 testRingTopicDisallowed :: (ASrvTransport, AStoreType) -> Spec
 testRingTopicDisallowed (ATransport (t :: TProxy c 'TServer), msType) =

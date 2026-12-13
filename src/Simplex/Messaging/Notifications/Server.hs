@@ -578,8 +578,8 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
               Left e -> logError $ "SMP client error: " <> tshow e
 
     -- A relay hands over the notices it kept once a subscription is made again, and a ring among them may be long over: ring
-    -- notices are dropped in the first seconds of the relay's session, while its subscriptions are being made again and
-    -- after a ring subscription is made. The session's own start is read here, as the agent's events can come later.
+    -- notices are dropped in the first seconds of the relay's session, while its subscriptions are being made again, and
+    -- after the queue's own subscription is made. The session's own start is read here, as the agent's events can come later.
     ringNoticeQuiet :: SessionId -> SMPServer -> NotifierId -> IO Bool
     ringNoticeQuiet sessId srv nId = do
       let RingQuiet {quietWindow = window} = ringQuiet
@@ -606,12 +606,11 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
             updated <- batchUpdateSrvSubStatus st srv Nothing nIds NSInactive
             logSubStatus srv "disconnected" (L.length nIds) updated
           CASubscribed srv serviceId nIds -> do
-            relaySubscribed srv
+            queuesSubscribed srv nIds
             updated <- batchUpdateSrvSubStatus st srv serviceId nIds NSActive
             let asService = if isJust serviceId then " as service" else ""
             logSubStatus srv ("subscribed" <> asService) (L.length nIds) updated
           CASubError srv errs -> do
-            relaySubscribed srv
             forM_ (L.nonEmpty $ mapMaybe (\(nId, err) -> (nId,) <$> queueSubErrorStatus err) $ L.toList errs) $ \subStatuses -> do
               updated <- batchUpdateSrvSubErrors st srv subStatuses
               logSubErrors srv subStatuses updated
@@ -645,6 +644,9 @@ ntfSubscriber NtfSubscriber {smpAgent = ca@SMPClientAgent {msgQ = msgQ_, agentQ}
         relaySubscribed srv = do
           now <- systemSeconds <$> getSystemTime
           atomically $ extendRelayQuiet ringQuiet now srv
+        queuesSubscribed srv nIds = do
+          now <- systemSeconds <$> getSystemTime
+          atomically $ quietSubscribedQueues ringQuiet now srv nIds
 
     logSubErrors :: SMPServer -> NonEmpty (SMP.NotifierId, NtfSubStatus) -> Int -> IO ()
     logSubErrors srv subs updated = forM_ (L.group $ L.sort $ L.map snd subs) $ \ss -> do

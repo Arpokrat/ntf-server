@@ -31,6 +31,7 @@ module Simplex.Messaging.Notifications.Server.Env
     quietRelayWindow,
     extendRelayQuiet,
     quietQueue,
+    quietSubscribedQueues,
     ringQuieted,
     sweepRingQuiet,
     defaultInactiveClientExpiration,
@@ -184,7 +185,7 @@ sweepRingLimiter RingLimiter {subRings, tokenRings} now = modifyTVar' subRings l
 
 -- | When ring notices are dropped, because a relay hands over the notices it kept once a subscription is made again and a ring
 -- among them may be long over: per relay, until a time (seconds), or maxBound while its subscriptions are being made again;
--- per queue, until a time after its ring subscription is made. A window of 0 drops nothing.
+-- per queue, until a time after its subscription is made. A window of 0 drops nothing.
 data RingQuiet = RingQuiet
   { quietWindow :: Int64,
     relayQuiet :: TVar (M.Map SMPServer Int64),
@@ -204,8 +205,8 @@ quietRelayWindow :: RingQuiet -> Int64 -> SMPServer -> STM ()
 quietRelayWindow RingQuiet {quietWindow, relayQuiet} now srv =
   when (quietWindow > 0) $ modifyTVar' relayQuiet $ M.insert srv (now + quietWindow)
 
--- | Some of the relay's subscriptions were made again while its notices were being dropped: they are dropped for the window
--- from now.
+-- | The relay's connection or its service subscription was made again while its notices were being dropped: they are dropped
+-- for the window from now.
 extendRelayQuiet :: RingQuiet -> Int64 -> SMPServer -> STM ()
 extendRelayQuiet RingQuiet {quietWindow, relayQuiet} now srv =
   modifyTVar' relayQuiet $ M.adjust (\t -> if t > now then now + quietWindow else t) srv
@@ -214,6 +215,16 @@ extendRelayQuiet RingQuiet {quietWindow, relayQuiet} now srv =
 quietQueue :: RingQuiet -> Int64 -> SMPServer -> NotifierId -> STM ()
 quietQueue RingQuiet {quietWindow, queueQuiet} now srv nId =
   when (quietWindow > 0) $ modifyTVar' queueQuiet $ M.insert (srv, nId) (now + quietWindow)
+
+-- | The relay answered subscriptions of these queues: the ring notices of each are dropped for the window from now, unless the
+-- relay's own window lasts as long. The relay's window is not moved, so that other queues' new subscriptions cannot keep it.
+quietSubscribedQueues :: RingQuiet -> Int64 -> SMPServer -> NonEmpty NotifierId -> STM ()
+quietSubscribedQueues RingQuiet {quietWindow, relayQuiet, queueQuiet} now srv nIds =
+  when (quietWindow > 0) $ do
+    relay <- M.lookup srv <$> readTVar relayQuiet
+    unless (any (>= end) relay) $ modifyTVar' queueQuiet $ \m -> foldr (\nId -> M.insertWith max (srv, nId) end) m nIds
+  where
+    end = now + quietWindow
 
 ringQuieted :: RingQuiet -> Int64 -> SMPServer -> NotifierId -> STM Bool
 ringQuieted RingQuiet {relayQuiet, queueQuiet} now srv nId = do
