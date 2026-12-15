@@ -1,0 +1,241 @@
+From 3803ded43b4e743394ee6a37c73a231bb34a8b87 Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Mon, 23 Nov 2026 21:05:11 +0000
+Subject: [PATCH 01/17] ntf-server: APNs topic and Team ID from the INI file,
+ neutral alert text, 2816-byte padding
+
+The APNs topic and the Team ID are read from the keys topic and team_id of a
+new [APNS] section of ntf-server.ini. They have no default: the server does not
+start when either is missing or empty.
+
+The alert text of the message push is "New activity".
+
+Notifications are padded to 2816 bytes, so that the largest push (3940 bytes)
+stays within the 4096-byte payload limit of APNs.
+---
+ .../Messaging/Notifications/Server/Main.hs    | 17 ++++++--
+ .../Notifications/Server/Push/APNS.hs         | 14 ++++---
+ tests/CLITests.hs                             | 12 ++++++
+ tests/NtfClient.hs                            |  2 +-
+ tests/NtfServerTests.hs                       | 40 +++++++++++++++++++
+ tests/Test.hs                                 |  3 +-
+ 6 files changed, 76 insertions(+), 12 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Server/Main.hs b/src/Simplex/Messaging/Notifications/Server/Main.hs
+index d1fd2496..c811434c 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Main.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Main.hs
+@@ -140,16 +140,21 @@ ntfServerCLI cfgPath logPath =
+                \# TTL and interval to check inactive clients\n\
+                \disconnect = off\n"
+             <> ("# ttl = " <> tshow (ttl defaultInactiveClientExpiration) <> "\n")
+-            <> ("# check_interval = " <> tshow (checkInterval defaultInactiveClientExpiration) <> "\n")
++            <> ("# check_interval = " <> tshow (checkInterval defaultInactiveClientExpiration) <> "\n\n")
++            <> "[APNS]\n\
++               \# Required: the iOS app's bundle identifier (APNs topic) and the Apple Developer Team ID.\n\
++               \# topic =\n\
++               \# team_id =\n"
+     enableStoreLog' = settingIsOn "STORE_LOG" "enable"
+     runServer startOptions ini = do
+       setLogLevel $ logLevel startOptions
+       hSetBuffering stdout LineBuffering
+       hSetBuffering stderr LineBuffering
++      apnsCfg <- either exitError pure iniAPNSConfig
+       fp <- checkSavedFingerprint cfgPath defaultX509Config
+       let host = either (const "<hostnames>") T.unpack $ lookupValue "TRANSPORT" "host" ini
+           port = T.unpack $ strictIni "TRANSPORT" "port" ini
+-          cfg@NtfServerConfig {transports} = serverConfig
++          cfg@NtfServerConfig {transports} = serverConfig apnsCfg
+           srv = ProtoServerWithAuth (NtfServer [THDomainName host] (if port == "443" then "" else port) (C.KeyHash fp)) Nothing
+       printServiceInfo serverVersion srv
+       printNtfServerConfig transports dbStoreConfig
+@@ -165,7 +170,11 @@ ntfServerCLI cfgPath logPath =
+               confirmMigrations = MCYesUp,
+               deletedTTL = iniDeletedTTL ini
+             }
+-        serverConfig =
++        iniAPNSConfig = defaultAPNSPushClientConfig <$> (encodeUtf8 <$> requiredIni "topic") <*> requiredIni "team_id"
++        requiredIni key = case lookupValue "APNS" key ini of
++          Right v | not (T.null v) -> Right v
++          _ -> Left $ "Error: " <> T.unpack key <> " is not set in section [APNS] of " <> iniFile <> "."
++        serverConfig apnsCfg =
+           NtfServerConfig
+             { transports = iniTransports ini,
+               controlPort = either (const Nothing) (Just . T.unpack) $ lookupValue "TRANSPORT" "control_port" ini,
+@@ -192,7 +201,7 @@ ntfServerCLI cfgPath logPath =
+                     ownServerDomains = either (const []) (map encodeUtf8 . T.words) $ lookupValue "SUBSCRIBER" "own_server_domains" ini,
+                     persistErrorInterval = 0 -- seconds
+                   },
+-              apnsConfig = defaultAPNSPushClientConfig,
++              apnsConfig = apnsCfg,
+               allowTestPushProvider = False,
+               subsBatchSize = 900,
+               inactiveClientExpiration =
+diff --git a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+index 0657e5ce..6dadcfbf 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+@@ -18,6 +18,7 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
+     PushProviderClient,
+     APNSErrorResponse (..),
+     apnsProviderHost,
++    apnsNotification,
+     defaultAPNSPushClientConfig,
+     createAPNSPushClient,
+     apnsPushProviderClient,
+@@ -204,16 +205,17 @@ apnsProviderHost = \case
+   PPApnsDev -> Just "api.sandbox.push.apple.com"
+   PPApnsProd -> Just "api.push.apple.com"
+ 
+-defaultAPNSPushClientConfig :: APNSPushClientConfig
+-defaultAPNSPushClientConfig =
++defaultAPNSPushClientConfig :: ByteString -> Text -> APNSPushClientConfig
++defaultAPNSPushClientConfig topic teamId =
+   APNSPushClientConfig
+     { tokenTTL = 1800, -- 30 minutes
+       authKeyFileEnv = "APNS_KEY_FILE", -- the environment variables APNS_KEY_FILE and APNS_KEY_ID must be set, or the server would fail to start
+       authKeyAlg = "ES256",
+       authKeyIdEnv = "APNS_KEY_ID",
+-      paddedNtfLength = 3072,
+-      appName = "chat.simplex.app",
+-      appTeamId = "5NN7GUYB6T",
++      -- the largest push, a message push, is then 3940 bytes: APNs refuses payloads over 4096 bytes
++      paddedNtfLength = 2816,
++      appName = topic,
++      appTeamId = teamId,
+       apnsPort = "443",
+       http2cfg = defaultHTTP2ClientConfig {bufferSize = 16384},
+       caStoreFile = "/etc/ssl/cert.pem",
+@@ -297,7 +299,7 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
+     encrypt :: ByteString -> (Text -> APNSNotification) -> Either C.CryptoError APNSNotification
+     encrypt ntfData f = f . safeDecodeUtf8 . U.encode <$> C.cbEncrypt tknDhSecret nonce ntfData paddedLen
+     apn aps notificationData = APNSNotification {aps, notificationData}
+-    apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "Encrypted message or another app event", category = Just ntfCategoryCheckMessage}
++    apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "New activity", category = Just ntfCategoryCheckMessage}
+ 
+ -- apnAlert alert = APNSAlert {alert, badge = Nothing, sound = Nothing, category = Nothing}
+ 
+diff --git a/tests/CLITests.hs b/tests/CLITests.hs
+index b177d600..083f81fa 100644
+--- a/tests/CLITests.hs
++++ b/tests/CLITests.hs
+@@ -235,6 +235,18 @@ ntfServerTest storeLog = do
+   lookupValue "TRANSPORT" "port" ini `shouldBe` Right "443"
+   lookupValue "TRANSPORT" "websockets" ini `shouldBe` Right "off"
+   doesFileExist (ntfCfgPath <> "/ca.key") `shouldReturn` True
++  let iniFile = ntfCfgPath <> "/ntf-server.ini"
++      startRefused key = do
++        r' <- lines <$> capture_ (withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())
++        r' `shouldContain` ["Error: " <> key <> " is not set in section [APNS] of " <> iniFile <> "."]
++        r' `shouldNotContain` ["Serving NTF protocol on port 443 (TLS)..."]
++      setAPNS kvs = writeIniFile iniFile ini {iniSections = HM.insert "APNS" kvs (iniSections ini)}
++  startRefused "topic"
++  setAPNS [("topic", "com.example.ntf-test"), ("team_id", "")]
++  startRefused "team_id"
++  setAPNS [("team_id", "TESTTEAM00")]
++  startRefused "topic"
++  setAPNS [("topic", "com.example.ntf-test"), ("team_id", "TESTTEAM00")]
+   r <- lines <$> capture_ (withArgs ["start"] $ (100000 `timeout` ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure (Just ()))
+   r `shouldContain` ["SMP notifications server v" <> simplexmqVersionCommit]
+   r `shouldContain` (if storeLog then ["Store log: " <> ntfLogPath <> "/ntf-server-store.log"] else ["Store log disabled."])
+diff --git a/tests/NtfClient.hs b/tests/NtfClient.hs
+index 9835e1cd..9a9a0bdd 100644
+--- a/tests/NtfClient.hs
++++ b/tests/NtfClient.hs
+@@ -137,7 +137,7 @@ ntfServerCfg =
+       pushQSize = 2,
+       smpAgentCfg = defaultSMPClientAgentConfig {persistErrorInterval = 0},
+       apnsConfig =
+-        defaultAPNSPushClientConfig
++        (defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00")
+           { apnsPort = apnsTestPort,
+             caStoreFile = "tests/fixtures/ca.crt"
+           },
+diff --git a/tests/NtfServerTests.hs b/tests/NtfServerTests.hs
+index 7fd430fe..74f3ec63 100644
+--- a/tests/NtfServerTests.hs
++++ b/tests/NtfServerTests.hs
+@@ -19,8 +19,11 @@ import qualified Data.Aeson.Types as JT
+ import Data.Bifunctor (first)
+ import qualified Data.ByteString.Base64.URL as U
+ import Data.ByteString.Char8 (ByteString)
++import qualified Data.ByteString.Char8 as B
++import qualified Data.ByteString.Lazy as LB
+ import qualified Data.List.NonEmpty as L
+ import Data.Text.Encoding (encodeUtf8)
++import Data.Time.Clock.System (SystemTime (..))
+ import NtfClient
+ import SMPClient as SMP
+ import ServerTests
+@@ -38,9 +41,11 @@ import ServerTests
+ import qualified Simplex.Messaging.Agent.Protocol as AP
+ import qualified Simplex.Messaging.Crypto as C
+ import Simplex.Messaging.Encoding
++import Simplex.Messaging.Encoding.String (StrEncoding (..))
+ import Simplex.Messaging.Notifications.Protocol
+ import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..))
+ import Simplex.Messaging.Notifications.Server.Push.APNS
++import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
+ import Simplex.Messaging.Notifications.Transport (THandleNTF)
+ import Simplex.Messaging.Parsers (parse, parseAll)
+ import Simplex.Messaging.Protocol hiding (notification)
+@@ -327,3 +332,38 @@ createNtfQueueNEW h sPub nPub = do
+   (rId', rId) #== "same queue ID"
+   let rcvNtfDhSecret = C.dh' rcvNtfSrvPubDhKey rcvNtfPrivDhKey
+   pure ((sId, rId, rKey, dhShared), nId, rcvNtfDhSecret)
++
++ntfPushSizeTests :: Spec
++ntfPushSizeTests =
++  it "should keep the largest push within APNs' payload limit of 4096 bytes" $ do
++    g <- C.newRandom
++    (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
++    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
++    nonce <- atomically $ C.randomCbNonce g
++    let apnsCfg = defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00"
++        tkn =
++          NtfTknRec
++            { ntfTknId = EntityId $ B.replicate 24 't',
++              token = DeviceToken PPApnsProd $ B.replicate 64 'a',
++              tknStatus = NTActive,
++              tknVerifyKey = tknPub,
++              tknDhPrivKey = dhPriv,
++              tknDhSecret = C.dh' dhPub dhPriv,
++              tknRegCode = NtfRegCode $ B.replicate 32 'c',
++              tknCronInterval = 0,
++              tknUpdatedAt = Nothing
++            }
++        hosts = B.replicate 60 'r' <> "." <> B.replicate 11 's' <> ".example.com," <> B.replicate 56 'o' <> ".onion"
++        Right srv = strDecode $ "smp://" <> strEncode SMP.testKeyHash <> "@" <> hosts
++        record =
++          PNMessageData
++            { smpQueue = SMPQueueNtf srv (EntityId $ B.replicate 24 'n'),
++              ntfTs = MkSystemTime 9999999999 0,
++              nmsgNonce = nonce,
++              encNMsgMeta = B.replicate 144 'm'
++            }
++        pushSize pn = either (error . show) (LB.length . J.encode) $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) pn
++    B.length (strEncode (srv :: SMPServer)) `shouldBe` 198
++    pushSize (PNMessage $ L.fromList $ replicate 6 record) `shouldSatisfy` (<= 4096)
++    pushSize (PNVerification $ NtfRegCode $ B.replicate 32 'c') `shouldSatisfy` (<= 4096)
++    pushSize PNCheckMessages `shouldSatisfy` (<= 4096)
+diff --git a/tests/Test.hs b/tests/Test.hs
+index c2968828..610c4839 100644
+--- a/tests/Test.hs
++++ b/tests/Test.hs
+@@ -53,7 +53,7 @@ import AgentTests.SchemaDump (schemaDumpTest)
+ 
+ #if defined(dbServerPostgres)
+ import CoreTests.XFTPStoreTests (xftpStoreTests, xftpMigrationTests)
+-import NtfServerTests (ntfServerTests)
++import NtfServerTests (ntfPushSizeTests, ntfServerTests)
+ import NtfClient (ntfTestServerDBConnectInfo, ntfTestStoreDBOpts)
+ import SMPClient (testServerDBConnectInfo, testStoreDBOpts)
+ import Simplex.Messaging.Notifications.Server.Store.Migrations (ntfServerMigrations)
+@@ -126,6 +126,7 @@ main = do
+         --   describe "SMP syntax" $ serverSyntaxTests (transport @WS)
+         --   before (pure (transport @WS, ASType SQSMemory SMSJournal)) serverTests
+ #if defined(dbServerPostgres)
++        describe "Notifications push size" ntfPushSizeTests
+         around_ (postgressBracket ntfTestServerDBConnectInfo) $
+           describe "Ntf server schema dump" $
+             postgresSchemaDumpTest

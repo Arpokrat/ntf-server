@@ -1,0 +1,70 @@
+From 6427904f5c219a9c121feadcbd088785f22395ca Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Tue, 1 Dec 2026 21:24:48 +0000
+Subject: [PATCH 13/17] ntf server: omit database connection string from
+ output, save stats first
+
+The notification server's part of upstream's "servers: read one message
+per queue in SUB, omit DB connection string (#2007)":
+
+* servers: omit database connection string from output, save stats first
+
+At start, the server prints "PostgreSQL database schema: <schema>"
+instead of the connection string, and it saves its statistics before it
+closes the database. The CLI test checks that the start output does not
+contain the connection string.
+
+(cherry picked from commit 71179c4d4e96893fbddc25770d279a0f52fc41f7)
+Upstream author: Evgeny @ SimpleX Chat <259188159+evgeny-simplex@users.noreply.github.com>, 2026-11-10.
+
+Backported to v7.0.1, notification server only. The hunks of
+Notifications/Server.hs, Notifications/Server/Main.hs and tests/CLITests.hs
+apply unchanged. The SMP server's hunks (Server/Main.hs, Server/CLI.hs,
+MsgStore/Postgres.hs and their test) are not included: the SMP server is
+not built or run from this branch.
+---
+ src/Simplex/Messaging/Notifications/Server.hs      | 2 +-
+ src/Simplex/Messaging/Notifications/Server/Main.hs | 4 ++--
+ tests/CLITests.hs                                  | 1 +
+ 3 files changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Server.hs b/src/Simplex/Messaging/Notifications/Server.hs
+index 27fd6118..5f2fcddf 100644
+--- a/src/Simplex/Messaging/Notifications/Server.hs
++++ b/src/Simplex/Messaging/Notifications/Server.hs
+@@ -163,7 +163,7 @@ ntfServer cfg@NtfServerConfig {transports, transportConfig = tCfg, startOptions}
+             >>= mapM (deRefWeak . workerThreadId >=> mapM_ killThread)
+ 
+     saveServer :: M ()
+-    saveServer = asks store >>= liftIO . closeNtfDbStore >> saveServerStats
++    saveServer = saveServerStats >> asks store >>= liftIO . closeNtfDbStore
+ 
+     serverStatsThread_ :: NtfServerConfig -> [M ()]
+     serverStatsThread_ NtfServerConfig {logStatsInterval = Just interval, logStatsStartTime, serverStatsLogFile} =
+diff --git a/src/Simplex/Messaging/Notifications/Server/Main.hs b/src/Simplex/Messaging/Notifications/Server/Main.hs
+index 9a75486f..7acde6a7 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Main.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Main.hs
+@@ -238,8 +238,8 @@ ntfServerCLI cfgPath logPath =
+     iniDeletedTTL ini = readIniDefault (86400 * defaultDeletedTTL) "STORE_LOG" "db_deleted_ttl" ini
+ 
+ printNtfServerConfig :: [(ServiceName, ASrvTransport, AddHTTP)] -> PostgresStoreCfg -> IO ()
+-printNtfServerConfig transports PostgresStoreCfg {dbOpts = DBOpts {connstr, schema}, dbStoreLogPath} = do
+-  B.putStrLn $ "PostgreSQL database: " <> connstr <> ", schema: " <> schema
++printNtfServerConfig transports PostgresStoreCfg {dbOpts = DBOpts {schema}, dbStoreLogPath} = do
++  B.putStrLn $ "PostgreSQL database schema: " <> schema
+   printServerConfig "NTF" transports dbStoreLogPath
+ 
+ data CliCommand
+diff --git a/tests/CLITests.hs b/tests/CLITests.hs
+index 39f195d1..9320c0bf 100644
+--- a/tests/CLITests.hs
++++ b/tests/CLITests.hs
+@@ -281,6 +281,7 @@ ntfServerTest storeLog = do
+   r `shouldContain` ["SMP notifications server v" <> simplexmqVersionCommit]
+   r `shouldContain` (if storeLog then ["Store log: " <> ntfLogPath <> "/ntf-server-store.log"] else ["Store log disabled."])
+   r `shouldContain` ["Serving NTF protocol on port 443 (TLS)..."]
++  r `shouldNotSatisfy` any (B.unpack ntfTestServerDBConnstr `isInfixOf`)
+   capture_ (withStdin "Y" . withArgs ["delete"] $ ntfServerCLI ntfCfgPath ntfLogPath)
+     >>= (`shouldSatisfy` ("WARNING: deleting the server will make all queues inaccessible" `isPrefixOf`))
+   doesFileExist (cfgPath <> "/ca.key") `shouldReturn` False

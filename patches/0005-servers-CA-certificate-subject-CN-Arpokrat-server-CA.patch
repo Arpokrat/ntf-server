@@ -1,0 +1,55 @@
+From ce0226497ce63737647d4b834030fab218093ea6 Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Tue, 24 Nov 2026 17:10:04 +0000
+Subject: [PATCH 05/17] servers: CA certificate subject "CN = Arpokrat server
+ CA, O = Arpokrat"
+
+The offline CA certificate that init makes now names Arpokrat. The
+fingerprint is unchanged in kind: the SHA-256 of ca.crt.
+---
+ src/Simplex/Messaging/Server/CLI.hs | 4 ++--
+ tests/CLITests.hs                   | 9 +++++++++
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Server/CLI.hs b/src/Simplex/Messaging/Server/CLI.hs
+index 720e57dd..e61335e6 100644
+--- a/src/Simplex/Messaging/Server/CLI.hs
++++ b/src/Simplex/Messaging/Server/CLI.hs
+@@ -172,8 +172,8 @@ createServerX509_ createCA cfgPath x509cfg = do
+         \distinguished_name = req_distinguished_name\n\
+         \prompt = no\n\n\
+         \[req_distinguished_name]\n\
+-        \CN = SMP server CA\n\
+-        \O = SimpleX\n\n\
++        \CN = Arpokrat server CA\n\
++        \O = Arpokrat\n\n\
+         \[v3]\n\
+         \subjectKeyIdentifier = hash\n\
+         \authorityKeyIdentifier = keyid:always\n\
+diff --git a/tests/CLITests.hs b/tests/CLITests.hs
+index 78190445..39f195d1 100644
+--- a/tests/CLITests.hs
++++ b/tests/CLITests.hs
+@@ -52,6 +52,7 @@ import Database.PostgreSQL.Simple.Types (Query (..))
+ import NtfClient (ntfTestServerDBConnectInfo, ntfTestServerDBConnstr, ntfTestStoreDBOpts)
+ import SMPClient (postgressBracket)
+ import Simplex.Messaging.Agent.Store.Postgres.Options (DBOpts (..))
++import Simplex.Messaging.Encoding.String (strEncode)
+ import Simplex.Messaging.Notifications.Server.Main
+ import System.Process (callCommand)
+ #endif
+@@ -236,6 +237,14 @@ ntfServerTest storeLog = do
+   lookupValue "TRANSPORT" "port" ini `shouldBe` Right "443"
+   lookupValue "TRANSPORT" "websockets" ini `shouldBe` Right "off"
+   doesFileExist (ntfCfgPath <> "/ca.key") `shouldReturn` True
++  [caCert] <- XF.readSignedObject (ntfCfgPath </> "ca.crt") :: IO [X.SignedCertificate]
++  let caSubject = X.certSubjectDN $ X.getCertificate caCert
++  map (X.getCharacterStringRawData . snd) (X.getDistinguishedElements caSubject) `shouldBe` ["Arpokrat server CA", "Arpokrat"]
++  X.getCharacterStringRawData <$> X.getDnElement X.DnOrganization caSubject `shouldBe` Just "Arpokrat"
++  X.certIssuerDN (X.getCertificate caCert) `shouldBe` caSubject
++  Fingerprint caFp <- loadFileFingerprint (ntfCfgPath </> "ca.crt")
++  caFp `shouldBe` C.sha256Hash (X.encodeSignedObject caCert)
++  B.readFile (ntfCfgPath </> "fingerprint") `shouldReturn` (strEncode caFp <> "\n")
+   let iniFile = ntfCfgPath <> "/ntf-server.ini"
+       startRefused key = do
+         r' <- lines <$> capture_ (withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())

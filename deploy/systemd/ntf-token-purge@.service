@@ -1,0 +1,20 @@
+# Deletes dead and never-verified notification tokens of one ntf-server instance, and unused ACTIVE ones when
+# NTF_PURGE_ACTIVE=on (deploy/ntf-token-purge.sql).
+# The instance name is the instance's system user and database role: ntf-token-purge@ntf.service for production,
+# ntf-token-purge@ntf_dev.service for the test instance. Started by ntf-token-purge@.timer.
+
+[Unit]
+Description=ntf-server token purge for database role %i
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=%i
+# PGDATABASE, NTF_DB_SCHEMA and NTF_PURGE_ACTIVE of the instance (deploy/production/purge.env, deploy/test/purge.env).
+EnvironmentFile=/etc/opt/arpokrat-ntf/%i/purge.env
+ExecStart=/usr/bin/psql -X -q -v ON_ERROR_STOP=1 -v schema=${NTF_DB_SCHEMA} -v purge_active=${NTF_PURGE_ACTIVE} -f /opt/arpokrat-ntf/deploy/ntf-token-purge.sql
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

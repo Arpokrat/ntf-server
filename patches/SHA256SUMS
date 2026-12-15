@@ -1,0 +1,17 @@
+b7d0634d7dc975ff48233be5c220cefe23d3a7c8a5808be35d0c7b073a804f5b  0001-ntf-server-APNs-topic-and-Team-ID-from-the-INI-file-.patch
+abed6966cde74bd3bb9170c3359ae4b5db1754949d65216623be23be8b12a15d  0002-ntf-server-validate-APNS-server-certificate-and-host.patch
+68467e60cb1239fcdf46b44880828910c14c1783cb72eb3e2919aff69fcdc1d7  0003-ntf-server-resume-push-notifications-after-APNS-erro.patch
+7dc2e714e43fbf90c24803ec0380ec59369095263a429a28fec33b118f9b5105  0004-ntf-server-refuse-to-start-without-a-readable-APNs-P.patch
+5d011c7bf03454378f71f013d2c0794c970a6931cae91e7f75cf55eaa8cbbd6c  0005-servers-CA-certificate-subject-CN-Arpokrat-server-CA.patch
+f3194ce6a57e61df1768f881d072898ef82b4972ff6e03e9216a64651983465a  0006-tests-no-push-reaches-an-APNs-server-with-another-CA.patch
+d9cc23bb68eef50d3ee50bc5e57cd635e66488bb1485e5eca1bd4f6a7bd251ea  0007-tests-no-push-for-a-token-deleted-from-the-database-.patch
+c13e18adf755f572f32e6e5011ac29f550b6cb132c17aaa0d68ccd63a2c0e96d  0008-tests-the-APNs-client-trusts-only-its-store-Apple-s-.patch
+ea166b6a1545733e090cbd1bd99162a47ab9d46b05d53ffefb88a78a9c26841c  0009-tests-a-token-deleted-while-the-server-runs-is-regis.patch
+f735bdf86c860c0a5ef725721a1d61e31cab269910407cfc6e63835004b6b48c  0010-ntf-server-refuse-to-connect-to-APNs-without-a-usabl.patch
+7bbff235794802ce42ca1a9520bd3a482ae87f789a8818d111ab22403733be91  0011-ntf-server-refuse-to-start-without-a-usable-APNs-CA-.patch
+ea6e00e6af183f5ae559882bcd7d105ff271f65112976bfbc1f4415a7bb6f2a3  0012-lib-ntf-server-reject-null-byte-in-host-and-server-w.patch
+e3c74f41b5c1ee9f5d6a55e56913c33f12e0ff37786a232fd597e2c2ea49036d  0013-ntf-server-omit-database-connection-string-from-outp.patch
+811ee8fd2118c88a1b324984fb9f69415aeef7d513198b58a232201fae6795d6  0014-ntf-server-push-the-newest-notices-that-fit-the-padd.patch
+df2f02959a0d1f4b190443a080884d7dcfc1601a39525b714602e5b11ea8f978  0015-ntf-server-ring-a-device-through-VoIP-pushes-for-rin.patch
+e3098283646ac6a9bd1798eaa3572dbbf1b37c4ae11d1d89266f5166263823a9  0016-ntf-server-rings-write-nothing-never-ring-late-canno.patch
+8179a2afeb661dbe4e3458265a5856cd6a5c188982ca6ad359082b0fda88ab15  0017-ntf-server-new-subscriptions-no-longer-hold-a-relay-.patch

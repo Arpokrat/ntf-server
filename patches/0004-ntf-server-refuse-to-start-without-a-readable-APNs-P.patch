@@ -1,0 +1,171 @@
+From 244a16f7fed0f1433c5f02e015c03ad46cef66bc Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Tue, 24 Nov 2026 17:09:50 +0000
+Subject: [PATCH 04/17] ntf-server: refuse to start without a readable APNs
+ P-256 key
+
+Before anything else, start checks the environment variables APNS_KEY_FILE
+and APNS_KEY_ID. The server exits when either is unset or empty, when the
+file cannot be read, or when it does not hold exactly one unencrypted EC
+P-256 private key in PEM. The message names the variable and never prints
+the key.
+---
+ .../Messaging/Notifications/Server/Main.hs    |  3 +-
+ .../Notifications/Server/Push/APNS.hs         | 27 ++++++++++++++--
+ tests/CLITests.hs                             | 31 +++++++++++++++++--
+ 3 files changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Server/Main.hs b/src/Simplex/Messaging/Notifications/Server/Main.hs
+index c811434c..d6247ba1 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Main.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Main.hs
+@@ -32,7 +32,7 @@ import Simplex.Messaging.Client.Agent (SMPClientAgentConfig (..), defaultSMPClie
+ import qualified Simplex.Messaging.Crypto as C
+ import Simplex.Messaging.Notifications.Server (runNtfServer)
+ import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..), defaultInactiveClientExpiration)
+-import Simplex.Messaging.Notifications.Server.Push.APNS (defaultAPNSPushClientConfig)
++import Simplex.Messaging.Notifications.Server.Push.APNS (checkAPNSKey, defaultAPNSPushClientConfig)
+ import Simplex.Messaging.Notifications.Transport (alpnSupportedNTFHandshakes, supportedServerNTFVRange)
+ import Simplex.Messaging.Protocol (ProtoServerWithAuth (..), pattern NtfServer)
+ import Simplex.Messaging.Server.CLI
+@@ -151,6 +151,7 @@ ntfServerCLI cfgPath logPath =
+       hSetBuffering stdout LineBuffering
+       hSetBuffering stderr LineBuffering
+       apnsCfg <- either exitError pure iniAPNSConfig
++      checkAPNSKey apnsCfg >>= either exitError pure
+       fp <- checkSavedFingerprint cfgPath defaultX509Config
+       let host = either (const "<hostnames>") T.unpack $ lookupValue "TRANSPORT" "host" ini
+           port = T.unpack $ strictIni "TRANSPORT" "port" ini
+diff --git a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+index fdc33ead..2e783327 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+@@ -20,11 +20,12 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
+     apnsProviderHost,
+     apnsNotification,
+     defaultAPNSPushClientConfig,
++    checkAPNSKey,
+     createAPNSPushClient,
+     apnsPushProviderClient,
+   ) where
+ 
+-import Control.Exception (Exception, throwIO)
++import Control.Exception (Exception, evaluate, throwIO)
+ import Control.Logger.Simple
+ import Control.Monad.Except
+ import Control.Monad.IO.Class
+@@ -45,6 +46,7 @@ import Data.Bifunctor (first)
+ import qualified Data.ByteString.Base64.URL as U
+ import Data.ByteString.Builder (lazyByteString)
+ import Data.ByteString.Char8 (ByteString)
++import qualified Data.ByteString.Char8 as B
+ import qualified Data.ByteString.Lazy.Char8 as LB
+ import qualified Data.CaseInsensitive as CI
+ import Data.Int (Int64)
+@@ -71,8 +73,9 @@ import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
+ import Simplex.Messaging.Parsers (defaultJSON)
+ import Simplex.Messaging.Transport.HTTP2 (HTTP2Body (..))
+ import Simplex.Messaging.Transport.HTTP2.Client
+-import Simplex.Messaging.Util (safeDecodeUtf8, tshow)
+-import System.Environment (getEnv)
++import Simplex.Messaging.Util (catchAll, safeDecodeUtf8, tshow)
++import System.Environment (getEnv, lookupEnv)
++import System.IO.Error (ioeGetErrorString, tryIOError)
+ import System.X509 (getSystemCertificateStore)
+ import UnliftIO.STM
+ 
+@@ -118,6 +121,24 @@ readECPrivateKey f = do
+   [PK.Unprotected (X.PrivKeyEC X.PrivKeyEC_Named {privkeyEC_name, privkeyEC_priv})] <- PK.readKeyFile f
+   pure EC.PrivateKey {private_curve = ECT.getCurveByName privkeyEC_name, private_d = privkeyEC_priv}
+ 
++checkAPNSKey :: APNSPushClientConfig -> IO (Either String ())
++checkAPNSKey APNSPushClientConfig {authKeyFileEnv, authKeyIdEnv} = runExceptT $ do
++  keyFile <- envValue authKeyFileEnv
++  _ <- envValue authKeyIdEnv
++  s <- liftIO (tryIOError $ B.readFile keyFile) >>= either (throwE . unreadable) pure
++  liftIO (evaluate (isP256Key $ PK.readKeyFileFromMemory s) `catchAll` \_ -> pure False) >>= \case
++    True -> pure ()
++    False -> throwE $ "Error: the file named by " <> authKeyFileEnv <> " is not an EC P-256 private key in PEM."
++  where
++    envValue name =
++      liftIO (lookupEnv name) >>= \case
++        Just v | not (null v) -> pure v
++        _ -> throwE $ "Error: " <> name <> " is not set."
++    unreadable e = "Error: the file named by " <> authKeyFileEnv <> " cannot be read (" <> ioeGetErrorString e <> ")."
++    isP256Key = \case
++      [PK.Unprotected (X.PrivKeyEC X.PrivKeyEC_Named {privkeyEC_name = ECT.SEC_p256r1})] -> True
++      _ -> False
++
+ data PushNotification
+   = PNVerification NtfRegCode
+   | PNMessage (NonEmpty PNMessageData)
+diff --git a/tests/CLITests.hs b/tests/CLITests.hs
+index 083f81fa..78190445 100644
+--- a/tests/CLITests.hs
++++ b/tests/CLITests.hs
+@@ -33,7 +33,7 @@ import Simplex.Messaging.Util (catchAll_)
+ import qualified SMPWeb
+ import Simplex.Messaging.Server.Web (serveStaticFiles, attachStaticFiles)
+ import System.Directory (doesFileExist)
+-import System.Environment (withArgs)
++import System.Environment (lookupEnv, setEnv, unsetEnv, withArgs)
+ import System.FilePath ((</>))
+ import System.IO.Silently (capture_)
+ import System.Timeout (timeout)
+@@ -42,7 +42,7 @@ import Test.Main (withStdin)
+ import UnliftIO (catchAny)
+ import UnliftIO.Async (async, cancel)
+ import UnliftIO.Concurrent (threadDelay)
+-import UnliftIO.Exception (bracket)
++import UnliftIO.Exception (bracket, finally)
+ import Util
+ 
+ #if defined(dbServerPostgres)
+@@ -53,6 +53,7 @@ import NtfClient (ntfTestServerDBConnectInfo, ntfTestServerDBConnstr, ntfTestSto
+ import SMPClient (postgressBracket)
+ import Simplex.Messaging.Agent.Store.Postgres.Options (DBOpts (..))
+ import Simplex.Messaging.Notifications.Server.Main
++import System.Process (callCommand)
+ #endif
+ 
+ cfgPath :: FilePath
+@@ -247,13 +248,39 @@ ntfServerTest storeLog = do
+   setAPNS [("team_id", "TESTTEAM00")]
+   startRefused "topic"
+   setAPNS [("topic", "com.example.ntf-test"), ("team_id", "TESTTEAM00")]
++  let p384KeyFile = ntfCfgPath </> "p384.key"
++      notP256 = "Error: the file named by APNS_KEY_FILE is not an EC P-256 private key in PEM."
++      keyRefused vars msg keyFile_ = do
++        r' <- lines <$> capture_ (withEnv vars $ withArgs ["start"] (ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure ())
++        r' `shouldContain` [msg]
++        r' `shouldNotContain` ["Serving NTF protocol on port 443 (TLS)..."]
++        forM_ keyFile_ $ \f -> keyLines f >>= mapM_ (\l -> r' `shouldNotSatisfy` any (l `isInfixOf`))
++  callCommand $ "openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out " <> p384KeyFile
++  keyRefused [("APNS_KEY_FILE", Nothing)] "Error: APNS_KEY_FILE is not set." Nothing
++  keyRefused [("APNS_KEY_ID", Nothing)] "Error: APNS_KEY_ID is not set." Nothing
++  keyRefused [("APNS_KEY_FILE", Nothing), ("APNS_KEY_ID", Nothing)] "Error: APNS_KEY_FILE is not set." Nothing
++  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "missing.p8")] "Error: the file named by APNS_KEY_FILE cannot be read (does not exist)." Nothing
++  keyRefused [("APNS_KEY_FILE", Just ntfCfgPath)] "Error: the file named by APNS_KEY_FILE cannot be read (inappropriate type)." Nothing
++  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "ca.key")] notP256 (Just $ ntfCfgPath </> "ca.key")
++  keyRefused [("APNS_KEY_FILE", Just p384KeyFile)] notP256 (Just p384KeyFile)
++  keyRefused [("APNS_KEY_FILE", Just $ ntfCfgPath </> "ca.crt")] notP256 Nothing
++  keyRefused [("APNS_KEY_FILE", Just iniFile)] notP256 Nothing
++  Just apnsKeyFile <- lookupEnv "APNS_KEY_FILE"
++  apnsKeyLines <- keyLines apnsKeyFile
+   r <- lines <$> capture_ (withArgs ["start"] $ (100000 `timeout` ntfServerCLI ntfCfgPath ntfLogPath) `catchAll_` pure (Just ()))
++  mapM_ (\l -> r `shouldNotSatisfy` any (l `isInfixOf`)) apnsKeyLines
+   r `shouldContain` ["SMP notifications server v" <> simplexmqVersionCommit]
+   r `shouldContain` (if storeLog then ["Store log: " <> ntfLogPath <> "/ntf-server-store.log"] else ["Store log disabled."])
+   r `shouldContain` ["Serving NTF protocol on port 443 (TLS)..."]
+   capture_ (withStdin "Y" . withArgs ["delete"] $ ntfServerCLI ntfCfgPath ntfLogPath)
+     >>= (`shouldSatisfy` ("WARNING: deleting the server will make all queues inaccessible" `isPrefixOf`))
+   doesFileExist (cfgPath <> "/ca.key") `shouldReturn` False
++  where
++    keyLines f = filter (\l -> not (null l) && not ("-----" `isPrefixOf` l)) . lines <$> readFile f
++    withEnv vars action = do
++      saved <- mapM (\(k, _) -> (,) k <$> lookupEnv k) vars
++      (mapM_ setVar vars >> action) `finally` mapM_ setVar saved
++    setVar (k, v) = maybe (unsetEnv k) (setEnv k) v
+ #endif
+ 
+ xftpServerTest :: Bool -> IO ()

@@ -1,0 +1,76 @@
+# ntf-server, production instance: the TestFlight and App Store builds (com.arpokrat.app), APNs Production, port 443.
+# Install as /etc/systemd/system/ntf.service, then: systemctl daemon-reload && systemctl enable --now ntf.service
+# Files it reads (deploy/README.md, "Order" and "Units"; none of them is in this repository):
+#   /opt/arpokrat-ntf/bin/ntf-server       the binary (root:root 0755)
+#   /etc/opt/arpokrat-ntf/ntf/server/      its identity and ntf-server.ini (made by `ntf-server init`)
+#   /etc/opt/arpokrat-ntf/ntf/apns.env     APNS_KEY_ID=<the production key's ID>
+#   /etc/opt/arpokrat-ntf/ntf/apns-key.p8  the production APNs key, owner ntf, mode 0400
+#   /etc/ssl/cert.pem                      Apple's two roots (deploy/apns-ca-store.sh)
+#   /run/postgresql                        the database socket (peer authentication as ntf)
+# It writes no file: its log goes to the journal only (journalctl -u ntf.service). With log_stats or
+# prometheus_interval enabled in the INI it would write in NTF_SERVER_LOG_PATH: add ReadWritePaths= for that directory.
+
+[Unit]
+Description=Arpokrat notification server, production (com.arpokrat.app, port 443)
+Wants=network-online.target
+After=network-online.target postgresql.service
+# A start that keeps failing stops being retried after 3 starts in 2 minutes: the unit is then `failed`.
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=ntf
+Group=ntf
+Environment=NTF_SERVER_CFG_PATH=/etc/opt/arpokrat-ntf/ntf/server
+Environment=NTF_SERVER_LOG_PATH=/var/opt/arpokrat-ntf/ntf
+Environment=APNS_KEY_FILE=/etc/opt/arpokrat-ntf/ntf/apns-key.p8
+EnvironmentFile=/etc/opt/arpokrat-ntf/ntf/apns.env
+ExecStart=/opt/arpokrat-ntf/bin/ntf-server start
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ntf
+# SIGINT lets the server close its database before it exits (upstream's own units use it).
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=10s
+LimitNOFILE=65535
+
+# Port 443 only: the one capability, and nothing else in the bounding set.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Hardening: each line was tested with the server (deploy/README.md, "Units").
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# The server runs no other program: only its own binary and the libraries it loads may be executed
+# (/usr/lib holds them all on Debian 13, where /lib and /lib64 lead into /usr).
+NoExecPaths=/
+ExecPaths=/opt/arpokrat-ntf/bin/ntf-server /usr/lib
+# The test instance's directory, its APNs key included, does not exist for this one.
+InaccessiblePaths=-/etc/opt/arpokrat-ntf/ntf_dev
+
+[Install]
+WantedBy=multi-user.target

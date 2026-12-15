@@ -1,0 +1,127 @@
+From 7e4675643e21b4fb910b305492a62c108979fc47 Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Fri, 4 Dec 2026 16:02:40 +0000
+Subject: [PATCH 14/17] ntf-server: push the newest notices that fit the
+ padding
+
+A message push carries the latest notice of up to six subscriptions of
+the token, each notice holding its relay's address. When the six did not
+fit the 2816-byte padding together (addresses above 1189 characters in
+all, 198 on average), the encryption failed and no push was sent to the
+token at all, for as long as these notices stayed among its six latest.
+
+The push now carries the newest notices that fit, at least the newest
+one, oldest first as before. The push keeps its single size (3940 bytes
+for a message push). A notice too long for the padding on its own still
+gives no push, as before.
+
+The test sends six notices with 199-character addresses (the newest five
+are pushed), five that leave room for the newest only, and six that fit
+(all six are pushed), each in a 3940-byte push; and one notice that does
+not fit on its own (no push).
+---
+ .../Notifications/Server/Push/APNS.hs         |  9 +++-
+ tests/NtfServerTests.hs                       | 50 ++++++++++++++++++-
+ 2 files changed, 56 insertions(+), 3 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+index b79a8634..c70c5133 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+@@ -51,9 +51,11 @@ import qualified Data.ByteString.Char8 as B
+ import qualified Data.ByteString.Lazy.Char8 as LB
+ import qualified Data.CaseInsensitive as CI
+ import Data.Int (Int64)
+-import Data.List (find)
++import Data.List (find, tails)
+ import Data.List.NonEmpty (NonEmpty (..))
++import qualified Data.List.NonEmpty as L
+ import Data.Map.Strict (Map)
++import Data.Maybe (fromMaybe, mapMaybe)
+ import Data.Text (Text)
+ import qualified Data.Text as T
+ import Data.Text.Encoding (encodeUtf8)
+@@ -323,7 +325,7 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
+     encrypt code $ \code' ->
+       apn APNSBackground {contentAvailable = 1} . Just $ J.object ["nonce" .= nonce, "verification" .= code']
+   PNMessage pnMessageData ->
+-    encrypt (encodePNMessages pnMessageData) $ \ntfData ->
++    encrypt (encodePNMessages $ newestThatFit pnMessageData) $ \ntfData ->
+       apn apnMutableContent . Just $ J.object ["nonce" .= nonce, "message" .= ntfData]
+   -- PNAlert text -> Right $ apn (apnAlert $ APNSAlertText text) Nothing
+   PNCheckMessages -> Right $ apn APNSBackground {contentAvailable = 1} . Just $ J.object ["checkMessages" .= True]
+@@ -331,6 +333,9 @@ apnsNotification NtfTknRec {tknDhSecret} nonce paddedLen = \case
+     encrypt :: ByteString -> (Text -> APNSNotification) -> Either C.CryptoError APNSNotification
+     encrypt ntfData f = f . safeDecodeUtf8 . U.encode <$> C.cbEncrypt tknDhSecret nonce ntfData paddedLen
+     apn aps notificationData = APNSNotification {aps, notificationData}
++    -- the notices come oldest first: leaving out the oldest ones that do not fit the padded length keeps the push from being dropped
++    newestThatFit ntfs = fromMaybe (L.last ntfs :| []) $ find fitsPadding $ mapMaybe L.nonEmpty $ tails $ L.toList ntfs
++    fitsPadding ntfs = C.canPad (B.length $ encodePNMessages ntfs) paddedLen
+     apnMutableContent = APNSMutableContent {mutableContent = 1, alert = APNSAlertText "New activity", category = Just ntfCategoryCheckMessage}
+ 
+ -- apnAlert alert = APNSAlert {alert, badge = Nothing, sound = Nothing, category = Nothing}
+diff --git a/tests/NtfServerTests.hs b/tests/NtfServerTests.hs
+index 6f7a92e0..87ed7c0b 100644
+--- a/tests/NtfServerTests.hs
++++ b/tests/NtfServerTests.hs
+@@ -719,7 +719,7 @@ createNtfQueueNEW h sPub nPub = do
+   pure ((sId, rId, rKey, dhShared), nId, rcvNtfDhSecret)
+ 
+ ntfPushSizeTests :: Spec
+-ntfPushSizeTests =
++ntfPushSizeTests = do
+   it "should keep the largest push within APNs' payload limit of 4096 bytes" $ do
+     g <- C.newRandom
+     (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
+@@ -752,3 +752,51 @@ ntfPushSizeTests =
+     pushSize (PNMessage $ L.fromList $ replicate 6 record) `shouldSatisfy` (<= 4096)
+     pushSize (PNVerification $ NtfRegCode $ B.replicate 32 'c') `shouldSatisfy` (<= 4096)
+     pushSize PNCheckMessages `shouldSatisfy` (<= 4096)
++  it "should send the newest notices that fit the padding, in a push of the same size, when the six latest do not all fit" $ do
++    g <- C.newRandom
++    (tknPub, _) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
++    (dhPub, dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
++    nonce <- atomically $ C.randomCbNonce g
++    let apnsCfg = defaultAPNSPushClientConfig "com.example.ntf-test" "TESTTEAM00"
++        dhSecret = C.dh' dhPub dhPriv
++        tkn =
++          NtfTknRec
++            { ntfTknId = EntityId $ B.replicate 24 't',
++              token = DeviceToken PPApnsProd $ B.replicate 64 'a',
++              tknStatus = NTActive,
++              tknVerifyKey = tknPub,
++              tknDhPrivKey = dhPriv,
++              tknDhSecret = dhSecret,
++              tknRegCode = NtfRegCode $ B.replicate 32 'c',
++              tknCronInterval = 0,
++              tknUpdatedAt = Nothing
++            }
++        server :: Int -> Int -> SMPServer
++        server label onions =
++          let domain = B.replicate label 'r' <> "." <> B.replicate 11 's' <> ".example.com"
++              hosts = B.intercalate "," $ domain : replicate onions (B.replicate 56 'o' <> ".onion")
++              Right srv = strDecode $ "smp://" <> strEncode SMP.testKeyHash <> "@" <> hosts
++           in srv
++        notices srvs =
++          L.fromList $
++            zipWith
++              (\i srv -> PNMessageData {smpQueue = SMPQueueNtf srv (EntityId $ B.pack $ replicate 23 'n' <> show i), ntfTs = MkSystemTime (9999999990 + fromIntegral i) 0, nmsgNonce = nonce, encNMsgMeta = B.replicate 144 'm'})
++              [1 :: Int ..]
++              srvs
++        times = map (\PNMessageData {ntfTs} -> ntfTs) . L.toList
++        sent ntfs = do
++          Right n@APNSNotification {aps = APNSMutableContent {}, notificationData = Just v} <- pure $ apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNMessage ntfs)
++          Right nonce' <- pure $ C.cbNonce <$> v .-> "nonce"
++          Right message <- pure $ v .-> "message"
++          Right decrypted <- pure $ C.cbDecrypt dhSecret nonce' message
++          Right received <- pure $ parse pnMessagesP (AP.INTERNAL "error parsing PNMessageData") decrypted
++          pure (LB.length $ J.encode n, times received)
++        fitting = notices $ replicate 6 $ server 60 1
++        long = notices $ replicate 6 $ server 61 1
++        newestOnly = notices $ replicate 5 (server 60 31) <> [server 60 1]
++    B.length (strEncode $ server 60 1) `shouldBe` 198
++    B.length (strEncode $ server 61 1) `shouldBe` 199
++    sent fitting `shouldReturn` (3940, times fitting)
++    sent long `shouldReturn` (3940, drop 1 $ times long)
++    sent newestOnly `shouldReturn` (3940, drop 5 $ times newestOnly)
++    either Just (const Nothing) (apnsNotification tkn nonce (paddedNtfLength apnsCfg) (PNMessage $ notices [server 60 41])) `shouldBe` Just C.CryptoLargeMsgError

@@ -1,0 +1,200 @@
+From 0639a9ba89121c58853e45722d801de1efc7070f Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Tue, 1 Dec 2026 21:23:55 +0000
+Subject: [PATCH 11/17] ntf-server: refuse to start without a usable APNs CA
+ store
+
+At start, the server reads the APNs CA store file (/etc/ssl/cert.pem) as
+the APNs client does when it connects. When the file is missing,
+unreadable, or yields no certificate, it does not start and exits with
+status 1.
+
+- The start command checks it right after the APNs key, before it prints
+  anything else, and stops with one line:
+  "Error: APNs CA store /etc/ssl/cert.pem is missing, unreadable or holds
+  no certificate: the server does not start until the store is fixed"
+- runNtfServerBlocking checks it again before it opens the database or
+  listens, so that every start refuses, and logs the same text as an
+  error.
+
+The check at each connection stays: the file can break after start.
+
+A new test starts the server with a missing, empty, DER, key-only and
+unreadable store, each refused before listening, then with Apple's two
+roots and the fixtures' CA, which starts and delivers a push. The test
+of the check at connection now starts the server with a usable store and
+removes it before the first push.
+---
+ src/Simplex/Messaging/Notifications/Server.hs |  6 ++-
+ .../Messaging/Notifications/Server/Main.hs    |  3 +-
+ .../Notifications/Server/Push/APNS.hs         | 11 ++++-
+ tests/NtfServerTests.hs                       | 48 +++++++++++++++++++
+ 4 files changed, 64 insertions(+), 4 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Server.hs b/src/Simplex/Messaging/Notifications/Server.hs
+index bc67d2ac..27fd6118 100644
+--- a/src/Simplex/Messaging/Notifications/Server.hs
++++ b/src/Simplex/Messaging/Notifications/Server.hs
+@@ -63,7 +63,7 @@ import Simplex.Messaging.Notifications.Protocol
+ import Simplex.Messaging.Notifications.Server.Control
+ import Simplex.Messaging.Notifications.Server.Env
+ import Simplex.Messaging.Notifications.Server.Prometheus
+-import Simplex.Messaging.Notifications.Server.Push.APNS (PushNotification (..), PushProviderError (..))
++import Simplex.Messaging.Notifications.Server.Push.APNS (PushNotification (..), PushProviderError (..), checkAPNSCAStore)
+ import Simplex.Messaging.Notifications.Server.Stats
+ import Simplex.Messaging.Notifications.Server.Store (NtfSTMStore, TokenNtfMessageRecord (..), stmStoreTokenLastNtf)
+ import Simplex.Messaging.Notifications.Server.Store.Postgres
+@@ -102,7 +102,9 @@ runNtfServer cfg = do
+   runNtfServerBlocking started cfg
+ 
+ runNtfServerBlocking :: TMVar Bool -> NtfServerConfig -> IO ()
+-runNtfServerBlocking started cfg = runReaderT (ntfServer cfg started) =<< newNtfServerEnv cfg
++runNtfServerBlocking started cfg@NtfServerConfig {apnsConfig} = do
++  checkAPNSCAStore apnsConfig >>= either (\e -> logError (T.pack e) >> exitFailure) pure
++  runReaderT (ntfServer cfg started) =<< newNtfServerEnv cfg
+ 
+ type M a = ReaderT NtfEnv IO a
+ 
+diff --git a/src/Simplex/Messaging/Notifications/Server/Main.hs b/src/Simplex/Messaging/Notifications/Server/Main.hs
+index d6247ba1..9a75486f 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Main.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Main.hs
+@@ -32,7 +32,7 @@ import Simplex.Messaging.Client.Agent (SMPClientAgentConfig (..), defaultSMPClie
+ import qualified Simplex.Messaging.Crypto as C
+ import Simplex.Messaging.Notifications.Server (runNtfServer)
+ import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..), defaultInactiveClientExpiration)
+-import Simplex.Messaging.Notifications.Server.Push.APNS (checkAPNSKey, defaultAPNSPushClientConfig)
++import Simplex.Messaging.Notifications.Server.Push.APNS (checkAPNSCAStore, checkAPNSKey, defaultAPNSPushClientConfig)
+ import Simplex.Messaging.Notifications.Transport (alpnSupportedNTFHandshakes, supportedServerNTFVRange)
+ import Simplex.Messaging.Protocol (ProtoServerWithAuth (..), pattern NtfServer)
+ import Simplex.Messaging.Server.CLI
+@@ -152,6 +152,7 @@ ntfServerCLI cfgPath logPath =
+       hSetBuffering stderr LineBuffering
+       apnsCfg <- either exitError pure iniAPNSConfig
+       checkAPNSKey apnsCfg >>= either exitError pure
++      checkAPNSCAStore apnsCfg >>= either (exitError . ("Error: " <>)) pure
+       fp <- checkSavedFingerprint cfgPath defaultX509Config
+       let host = either (const "<hostnames>") T.unpack $ lookupValue "TRANSPORT" "host" ini
+           port = T.unpack $ strictIni "TRANSPORT" "port" ini
+diff --git a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+index 837f5aa4..b79a8634 100644
+--- a/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
++++ b/src/Simplex/Messaging/Notifications/Server/Push/APNS.hs
+@@ -21,6 +21,7 @@ module Simplex.Messaging.Notifications.Server.Push.APNS
+     apnsNotification,
+     defaultAPNSPushClientConfig,
+     checkAPNSKey,
++    checkAPNSCAStore,
+     createAPNSPushClient,
+     apnsPushProviderClient,
+   ) where
+@@ -295,7 +296,15 @@ connectHTTPS2 apnsHost APNSPushClientConfig {apnsPort, http2cfg, caStoreFile} ht
+       pure r
+   where
+     disconnected = atomically $ writeTVar https2Client Nothing
+-    noStore = "APNs CA store " <> caStoreFile <> " is missing, unreadable or holds no certificate: not connecting to " <> apnsHost <> ", no push is sent until the store is fixed"
++    noStore = unusableCAStore caStoreFile <> ": not connecting to " <> apnsHost <> ", no push is sent until the store is fixed"
++
++checkAPNSCAStore :: APNSPushClientConfig -> IO (Either String ())
++checkAPNSCAStore APNSPushClientConfig {caStoreFile} =
++  maybe (Left $ unusableCAStore caStoreFile <> ": the server does not start until the store is fixed") (const $ Right ())
++    <$> XS.readCertificateStore caStoreFile
++
++unusableCAStore :: FilePath -> String
++unusableCAStore f = "APNs CA store " <> f <> " is missing, unreadable or holds no certificate"
+ 
+ getApnsHTTP2Client :: APNSPushClient -> IO (Either HTTP2ClientError HTTP2Client)
+ getApnsHTTP2Client APNSPushClient {https2Client, apnsHost, apnsCfg} =
+diff --git a/tests/NtfServerTests.hs b/tests/NtfServerTests.hs
+index e7364d7b..ad608054 100644
+--- a/tests/NtfServerTests.hs
++++ b/tests/NtfServerTests.hs
+@@ -52,6 +52,7 @@ import qualified Simplex.Messaging.Crypto as C
+ import Simplex.Messaging.Encoding
+ import Simplex.Messaging.Encoding.String (StrEncoding (..))
+ import Simplex.Messaging.Notifications.Protocol
++import Simplex.Messaging.Notifications.Server (runNtfServerBlocking)
+ import Simplex.Messaging.Notifications.Server.Env (NtfServerConfig (..))
+ import Simplex.Messaging.Notifications.Server.Push.APNS
+ import Simplex.Messaging.Notifications.Server.Store.Types (NtfTknRec (..))
+@@ -63,6 +64,7 @@ import Simplex.Messaging.Transport
+ import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
+ import Simplex.Messaging.Transport.Server (ServerCredentials (..))
+ import System.Directory (createDirectoryIfMissing, emptyPermissions, getPermissions, removeDirectoryRecursive, removeFile, setPermissions)
++import System.Exit (ExitCode (..))
+ import System.FilePath ((</>))
+ import System.Process (callCommand)
+ import System.Timeout (timeout)
+@@ -80,6 +82,7 @@ ntfServerTests ps@(t, _) = do
+     it "should send no push to an APNS server with another CA or another host name" $ testApnsImpostorGetsNoPush t
+     it "should trust only the CAs of its store: Apple's two roots refuse the mock server, with the fixtures' CA added it is accepted" $ testApnsAppleRootsStore t
+     it "should refuse to connect while its CA store is missing, empty, unreadable or holds no certificate, and send pushes once it is fixed" $ testApnsUnusableStore t
++    it "should refuse to start while its CA store is missing, empty, unreadable or holds no certificate, and start and send pushes with Apple's two roots and the fixtures' CA" $ testApnsStoreCheckedAtStart t
+   describe "APNS push delivery" $ do
+     it "resumes sending notifications after the push provider is unreachable" $ testPushWorkerResumesAfterOutage t
+     it "does not connect to the push provider when the key file is not configured" testNoConnectWithoutKeyFile
+@@ -264,12 +267,14 @@ testApnsUnusableStore (ATransport (t :: TProxy c 'TServer)) = do
+             { transports = [(ntfTestPort, ATransport t, False)],
+               apnsConfig = apnsConfig {caStoreFile = store, reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
+             }
++    B.writeFile store rootsAndCA
+     withAPNSMockServer $ \apns ->
+       withNtfServerCfg ntfCfg $ \_ ->
+         testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
+           let pushAfterRegistration corrId wait = do
+                 RespNtf _ NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey (corrId, NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
+                 isJust <$> timeout wait (getMockNotification apns tkn)
++          removeFile store
+           pushAfterRegistration "1" 3000000 `shouldReturn` False
+           B.writeFile store ""
+           pushAfterRegistration "2" 3000000 `shouldReturn` False
+@@ -287,6 +292,49 @@ testApnsUnusableStore (ATransport (t :: TProxy c 'TServer)) = do
+     NtfServerConfig {apnsConfig} = ntfServerCfg
+     storeError store (e :: IOError) = ("APNs CA store " <> store <> " is missing, unreadable or holds no certificate") `isInfixOf` show e
+ 
++testApnsStoreCheckedAtStart :: ASrvTransport -> Expectation
++testApnsStoreCheckedAtStart (ATransport (t :: TProxy c 'TServer)) = do
++  createDirectoryIfMissing True d
++  (`E.finally` removeDirectoryRecursive d) $ do
++    rootsAndCA <- B.concat <$> mapM B.readFile ["tests/fixtures/apns_roots.pem", "tests/fixtures/ca.crt"]
++    fixturesCA <- maybe [] XS.listCertificates <$> XS.readCertificateStore "tests/fixtures/ca.crt"
++    length fixturesCA `shouldBe` 1
++    keyPem <- B.readFile "tests/fixtures/server.key"
++    let missing = d </> "missing.pem"
++        empty = d </> "empty.pem"
++        der = d </> "ca.der"
++        keyOnly = d </> "key_only.pem"
++        unreadable = d </> "unreadable.pem"
++        usable = d </> "usable.pem"
++    B.writeFile empty ""
++    B.writeFile der $ B.concat $ map X.encodeSignedObject fixturesCA
++    B.writeFile keyOnly keyPem
++    B.writeFile unreadable rootsAndCA
++    setPermissions unreadable emptyPermissions
++    B.readFile unreadable `shouldThrow` anyIOException
++    B.writeFile usable rootsAndCA
++    forM_ [missing, empty, der, keyOnly, unreadable] $ \store -> do
++      checkAPNSCAStore (apnsCfg store) `shouldReturn` Left ("APNs CA store " <> store <> " is missing, unreadable or holds no certificate: the server does not start until the store is fixed")
++      started <- newEmptyTMVarIO
++      r <- timeout 5000000 (E.try $ runNtfServerBlocking started $ ntfCfg store)
++      r `shouldBe` Just (Left $ ExitFailure 1)
++      atomically (tryReadTMVar started) `shouldReturn` Nothing
++    checkAPNSCAStore (apnsCfg usable) `shouldReturn` Right ()
++    g <- C.newRandom
++    (tknPub, tknKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
++    (dhPub, _dhPriv :: C.PrivateKeyX25519) <- atomically $ C.generateKeyPair g
++    let tkn = DeviceToken PPApnsTest "abcd"
++    withAPNSMockServer $ \apns ->
++      withNtfServerCfg (ntfCfg usable) $ \_ ->
++        testNtfClient $ \(nh :: THandleNTF c 'TClient) -> do
++          RespNtf "1" NoEntity (NRTknId _ _) <- signSendRecvNtf nh tknKey ("1", NoEntity, TNEW $ NewNtfTkn tkn tknPub dhPub)
++          (isJust <$> timeout 5000000 (getMockNotification apns tkn)) `shouldReturn` True
++  where
++    d = "tests/tmp/apns-store-at-start"
++    NtfServerConfig {apnsConfig} = ntfServerCfg
++    apnsCfg store = apnsConfig {caStoreFile = store, reconnectInterval = RetryInterval {initialInterval = 100000, increaseAfter = 0, maxInterval = 200000}}
++    ntfCfg store = ntfServerCfg {transports = [(ntfTestPort, ATransport t, False)], apnsConfig = apnsCfg store}
++
+ testPushWorkerResumesAfterOutage :: ASrvTransport -> Expectation
+ testPushWorkerResumesAfterOutage (ATransport (t :: TProxy c 'TServer)) = do
+   g <- C.newRandom

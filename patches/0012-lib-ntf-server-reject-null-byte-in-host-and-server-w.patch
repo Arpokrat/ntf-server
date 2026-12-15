@@ -1,0 +1,125 @@
+From d0113bbeb8da06570c1eef1bb16e934d89e95e5e Mon Sep 17 00:00:00 2001
+From: Arpokrat <dev@arpokrat.com>
+Date: Tue, 1 Dec 2026 21:24:35 +0000
+Subject: [PATCH 12/17] lib, ntf server: reject null byte in host and server
+ without key hash (#2027)
+
+* core: reject empty server key hash and null byte in host
+
+* core: reject notification subscription to a server without key hash
+
+* lib: exclude null byte in host with the other excluded characters
+
+* tests: name the subscription server address test by the rejected values
+
+(cherry picked from commit e8aff94ca93c60725115ae97bf3cd67812b01ba1)
+Upstream author: Evgeny @ SimpleX Chat <259188159+evgeny-simplex@users.noreply.github.com>, 2026-11-07.
+
+Backported to v7.0.1. The source changes apply unchanged. In the tests,
+only this commit's test is taken: the 7.0.1 test file has none of the
+"Notification server restart" and "Notification service" tests of other
+upstream commits, and it now imports NonEmpty and TransportHost.
+---
+ .../Messaging/Notifications/Protocol.hs       |  6 +++++-
+ src/Simplex/Messaging/Transport/Client.hs     |  2 +-
+ tests/CoreTests/EncodingTests.hs              |  2 ++
+ tests/NtfServerTests.hs                       | 20 +++++++++++++++++++
+ 4 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/src/Simplex/Messaging/Notifications/Protocol.hs b/src/Simplex/Messaging/Notifications/Protocol.hs
+index 45376a78..5d8b3f40 100644
+--- a/src/Simplex/Messaging/Notifications/Protocol.hs
++++ b/src/Simplex/Messaging/Notifications/Protocol.hs
+@@ -390,9 +390,13 @@ data SMPQueueNtf = SMPQueueNtf
+ instance Encoding SMPQueueNtf where
+   smpEncode SMPQueueNtf {smpServer, notifierId} = smpEncode (smpServer, notifierId)
+   smpP = do
+-    smpServer <- updateSMPServerHosts <$> smpP
++    smpServer <- updateSMPServerHosts <$> (requireKeyHash <$?> smpP)
+     notifierId <- smpP
+     pure SMPQueueNtf {smpServer, notifierId}
++    where
++      requireKeyHash srv
++        | B.null (C.unKeyHash (keyHash srv)) = Left "SMP server without key hash"
++        | otherwise = Right srv
+ 
+ instance StrEncoding SMPQueueNtf where
+   strEncode SMPQueueNtf {smpServer, notifierId} = strEncode smpServer <> "/" <> strEncode notifierId
+diff --git a/src/Simplex/Messaging/Transport/Client.hs b/src/Simplex/Messaging/Transport/Client.hs
+index a6719c9e..b2fcaf56 100644
+--- a/src/Simplex/Messaging/Transport/Client.hs
++++ b/src/Simplex/Messaging/Transport/Client.hs
+@@ -89,7 +89,7 @@ instance StrEncoding TransportHost where
+       [ THIPv4 <$> ((,,,) <$> ipNum <*> ipNum <*> ipNum <*> A.decimal),
+         maybe (Left "bad IPv6") (Right . THIPv6 . fromIPv6w) . readMaybe . B.unpack <$?> ipv6StrP,
+         THOnionHost <$> ((<>) <$> A.takeWhile (\c -> isAsciiLower c || isDigit c) <*> A.string ".onion"),
+-        THDomainName . B.unpack <$> (notOnion <$?> A.takeWhile1 (A.notInClass ":#,;/ \n\r\t[]"))
++        THDomainName . B.unpack <$> (notOnion <$?> A.takeWhile1 (A.notInClass ":#,;/ \n\r\t[]\0"))
+       ]
+     where
+       ipNum = validIP <$?> (A.decimal <* A.char '.')
+diff --git a/tests/CoreTests/EncodingTests.hs b/tests/CoreTests/EncodingTests.hs
+index 66ec9773..fc6e964c 100644
+--- a/tests/CoreTests/EncodingTests.hs
++++ b/tests/CoreTests/EncodingTests.hs
+@@ -57,6 +57,8 @@ encodingTests = modifyMaxSuccess (const 1000) $ do
+         shouldNotParse @TransportHost "smp#simplex.im" "endOfInput"
+         shouldNotParse @TransportHost "smp simplex.im" "endOfInput"
+         shouldNotParse @TransportHost "smp\nsimplex.im" "endOfInput"
++        shouldNotParse @TransportHost "smp\0simplex.im" "endOfInput"
++        shouldReject @TransportHost "\0"
+     describe "onion hosts" $ do
+       it "should encode / decode onion host" $ THOnionHost "beccx4yfxxbvyhqypaavemqurytl6hozr47wfc7uuecacjqdvwpw2xid.onion" #==# "beccx4yfxxbvyhqypaavemqurytl6hozr47wfc7uuecacjqdvwpw2xid.onion"
+       it "should only allow latin letters and digits" $ do
+diff --git a/tests/NtfServerTests.hs b/tests/NtfServerTests.hs
+index ad608054..6f7a92e0 100644
+--- a/tests/NtfServerTests.hs
++++ b/tests/NtfServerTests.hs
+@@ -25,6 +25,7 @@ import Data.ByteString.Char8 (ByteString)
+ import qualified Data.ByteString.Char8 as B
+ import qualified Data.ByteString.Lazy as LB
+ import Data.List (isInfixOf)
++import Data.List.NonEmpty (NonEmpty (..))
+ import qualified Data.List.NonEmpty as L
+ import Data.Maybe (isJust, isNothing)
+ import Data.Text.Encoding (encodeUtf8)
+@@ -61,6 +62,7 @@ import Simplex.Messaging.Parsers (parse, parseAll)
+ import Simplex.Messaging.Protocol hiding (notification)
+ import Simplex.Messaging.Server.Env.STM (AStoreType)
+ import Simplex.Messaging.Transport
++import Simplex.Messaging.Transport.Client (TransportHost (..))
+ import Simplex.Messaging.Transport.HTTP2.Server (HTTP2ServerConfig (..))
+ import Simplex.Messaging.Transport.Server (ServerCredentials (..))
+ import System.Directory (createDirectoryIfMissing, emptyPermissions, getPermissions, removeDirectoryRecursive, removeFile, setPermissions)
+@@ -89,6 +91,7 @@ ntfServerTests ps@(t, _) = do
+   describe "Notification subscriptions (NKEY)" $ testNotificationSubscription ps createNtfQueueNKEY
+   describe "Notification subscriptions (NEW with ntf creds)" $ testNotificationSubscription ps createNtfQueueNEW
+   describe "Retried notification subscription" $ testRetriedNtfSubscription ps
++  describe "Notification subscription address" $ testSNEWServerAddress ps
+   describe "Token deleted from the database" $ do
+     testDeletedTokenGetsNoPush ps
+     testDeletedTokenRegistersAgain ps
+@@ -655,6 +658,23 @@ type CreateQueueFunc =
+   NtfPublicAuthKey ->
+   IO ((SenderId, RecipientId, RcvPrivateAuthKey, RcvDhSecret), NotifierId, C.DhSecret 'C.X25519)
+ 
++testSNEWServerAddress :: (ASrvTransport, AStoreType) -> Spec
++testSNEWServerAddress (ATransport t, _msType) =
++  it "should reject a server without key hash or with a null byte in the host" $ do
++    g <- C.newRandom
++    (_nPub, nKey) <- atomically $ C.generateAuthKeyPair C.SEd25519 g
++    withAPNSMockServer $ \apns ->
++      ntfTest t $ \nh -> do
++        (tknKey, _dhSecret, tId, regCode) <- registerToken nh apns "abcd"
++        RespNtf "2" _ NROk <- signSendRecvNtf nh tknKey ("2", tId, TVFY regCode)
++        let nulHostSrv = SMPServer (THDomainName "\0" :| []) SMP.testPort SMP.testKeyHash
++            emptyKeyHashSrv = SMPServer SMP.testHost SMP.testPort (C.KeyHash "")
++        RespNtf "3" NoEntity (NRErr (CMD SYNTAX)) <-
++          signSendRecvNtf nh tknKey ("3", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf nulHostSrv (EntityId "abcd")) nKey)
++        RespNtf "4" NoEntity (NRErr (CMD SYNTAX)) <-
++          signSendRecvNtf nh tknKey ("4", NoEntity, SNEW $ NewNtfSub tId (SMPQueueNtf emptyKeyHashSrv (EntityId "abcd")) nKey)
++        pure ()
++
+ createNtfQueueNKEY :: CreateQueueFunc
+ createNtfQueueNKEY h sPub nPub = do
+   g <- C.newRandom

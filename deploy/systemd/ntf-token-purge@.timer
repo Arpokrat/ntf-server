@@ -1,0 +1,13 @@
+# Runs the token purge of one ntf-server instance every hour:
+#   systemctl enable --now ntf-token-purge@ntf.timer ntf-token-purge@ntf_dev.timer
+
+[Unit]
+Description=Hourly ntf-server token purge for database role %i
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
