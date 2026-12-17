@@ -226,3 +226,9 @@ links them dynamically.
 A new build is: the patch, two builds from a clean state (`build/build.sh`) with the same SHA-256, the tests
 (`build/test.sh`), the purge test and the smoke run; then `build/PATCHED_COMMIT`, the reference SHA-256 above and the
 table of running instances are updated, before an instance starts on it.
+
+## Credits
+
+Patches 0002, 0003 and 0012 are upstream simplexmq changes (pull requests #1998, #2020 and #2027 of
+https://github.com/simplex-chat/simplexmq), backported to 7.0.1 as they were written by their authors.
+All other patches are Arpokrat's.
