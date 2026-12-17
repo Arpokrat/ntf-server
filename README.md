@@ -114,7 +114,7 @@ each instance runs.
 
 | Instance | App build | Commit |
 |---|---|---|
-| production | `com.arpokrat.app` | `315cfbefb072878b6c9ee4f9b4c4019d673d44f5` (patches 1 to 16, tag `arpokrat-7.0.1-16`), since 2026-12-12 21:25 UTC; `e0fa29b8af5111f8897427a5563f9f6e1529902b` (patches 1 to 17, tag `arpokrat-7.0.1-17`) released, deployment pending |
+| production | `com.arpokrat.app` | `e0fa29b8af5111f8897427a5563f9f6e1529902b` (patches 1 to 17, tag `arpokrat-7.0.1-17`), since the date of this line's commit; before it `315cfbefb072878b6c9ee4f9b4c4019d673d44f5` (patches 1 to 16, tag `arpokrat-7.0.1-16`), from 2026-12-12 21:25 UTC |
 | test | `com.arpokrat.app.dev` | none running |
 
 When a server is updated, the commit it runs is added here before it starts.
